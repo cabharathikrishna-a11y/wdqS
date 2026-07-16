@@ -433,7 +433,7 @@ fun KeepNotesView(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                             } else {
                                 val outPhotoFile = File(StorageHelper.getAppFilesDir(context), "note_photo_${System.currentTimeMillis()}.jpg")
                                 activePhotoFile = outPhotoFile
-                                val photoUri = androidx.core.content.FileProvider.getUriForFile(context, "com.example.fileprovider", outPhotoFile)
+                                val photoUri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outPhotoFile)
                                 takePhotoLauncher.launch(photoUri)
                             }
                         }) {
@@ -447,7 +447,7 @@ fun KeepNotesView(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                             } else {
                                 val outVideoFile = File(StorageHelper.getAppFilesDir(context), "note_video_${System.currentTimeMillis()}.mp4")
                                 activeVideoFile = outVideoFile
-                                val videoUri = androidx.core.content.FileProvider.getUriForFile(context, "com.example.fileprovider", outVideoFile)
+                                val videoUri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outVideoFile)
                                 captureVideoLauncher.launch(videoUri)
                             }
                         }) {
@@ -1157,7 +1157,7 @@ private fun KeepNoteMediaItem(
                             }
                             context.startActivity(intent)
                         } else {
-                            val authority = "com.example.fileprovider"
+                            val authority = "${context.packageName}.fileprovider"
                             val uri = androidx.core.content.FileProvider.getUriForFile(context, authority, file)
                             val intent = Intent(Intent.ACTION_VIEW).apply {
                                 val extension = file.extension.lowercase()

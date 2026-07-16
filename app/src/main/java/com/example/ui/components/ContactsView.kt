@@ -850,7 +850,7 @@ fun ContactsView(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                                                 .combinedClickable(
                                                     onClick = {
                                                         try {
-                                                            val authority = "com.example.fileprovider"
+                                                            val authority = "${context.packageName}.fileprovider"
                                                             val uri = androidx.core.content.FileProvider.getUriForFile(context, authority, file)
                                                             val intent = Intent(Intent.ACTION_VIEW).apply {
                                                                 val mimeType = if (isPhoto) "image/*" else if (isVideo) "video/*" else "application/pdf"
@@ -977,7 +977,7 @@ fun ContactsView(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                                                 .combinedClickable(
                                                     onClick = {
                                                         try {
-                                                            val authority = "com.example.fileprovider"
+                                                            val authority = "${context.packageName}.fileprovider"
                                                             val uri = androidx.core.content.FileProvider.getUriForFile(context, authority, file)
                                                             val intent = Intent(Intent.ACTION_VIEW).apply {
                                                                 setDataAndType(uri, context.contentResolver.getType(uri) ?: "*/*")
