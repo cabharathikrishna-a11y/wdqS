@@ -1,5 +1,13 @@
 {
   "rules": {
+    "update_config": {
+      ".read": "true",
+      ".write": "auth != null"
+    },
+    "versionId": {
+      ".read": "true",
+      ".write": "auth != null"
+    },
     "users": {
       ".read": "auth != null",
       "$username": {

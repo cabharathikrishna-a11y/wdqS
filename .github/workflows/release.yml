@@ -175,6 +175,8 @@ jobs:
         files: app/build/outputs/apk/release/app-release.apk
 
     - name: Update Firebase Realtime Database Update Config
+      env:
+        FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_CREDENTIALS }}
       run: |
         VERSION_CODE=${{ env.VERSION_CODE }}
         REPO_NAME="${{ github.repository }}"
@@ -183,12 +185,37 @@ jobs:
         OWNER=$(echo "$REPO_NAME" | cut -d'/' -f1)
         REPO=$(echo "$REPO_NAME" | cut -d'/' -f2)
         
+        # Check if service account is available to obtain an OAuth2 access token
+        AUTH_HEADER=""
+        if [ -n "$FIREBASE_SERVICE_ACCOUNT" ]; then
+          echo "Authenticating using Firebase Service Account credentials..."
+          echo "$FIREBASE_SERVICE_ACCOUNT" > firebase-key.json
+          gcloud auth activate-service-account --key-file=firebase-key.json
+          TOKEN=$(gcloud auth print-access-token)
+          AUTH_HEADER="Authorization: Bearer $TOKEN"
+          rm -f firebase-key.json
+        else
+          echo "INFO: FIREBASE_CREDENTIALS secret is not set, attempting unauthenticated write..."
+        fi
+        
         # Update update_config.json
-        curl -X PUT -H "Content-Type: application/json" \
-          -d "{\"versionId\": $VERSION_CODE, \"apkFileId\": \"$APK_URL\", \"githubOwner\": \"$OWNER\", \"githubRepo\": \"$REPO\"}" \
-          "https://lifeosca.asia-southeast1.firebasedatabase.app/update_config.json"
-          
-        # Update versionId.json
-        curl -X PUT -H "Content-Type: application/json" \
-          -d "$VERSION_CODE" \
-          "https://lifeosca.asia-southeast1.firebasedatabase.app/versionId.json"
+        if [ -n "$AUTH_HEADER" ]; then
+          curl -X PUT -H "Content-Type: application/json" -H "$AUTH_HEADER" \
+            -d "{\"versionId\": $VERSION_CODE, \"apkFileId\": \"$APK_URL\", \"githubOwner\": \"$OWNER\", \"githubRepo\": \"$REPO\"}" \
+            "https://lifeosca.asia-southeast1.firebasedatabase.app/update_config.json"
+            
+          # Update versionId.json
+          curl -X PUT -H "Content-Type: application/json" -H "$AUTH_HEADER" \
+            -d "$VERSION_CODE" \
+            "https://lifeosca.asia-southeast1.firebasedatabase.app/versionId.json"
+        else
+          curl -X PUT -H "Content-Type: application/json" \
+            -d "{\"versionId\": $VERSION_CODE, \"apkFileId\": \"$APK_URL\", \"githubOwner\": \"$OWNER\", \"githubRepo\": \"$REPO\"}" \
+            "https://lifeosca.asia-southeast1.firebasedatabase.app/update_config.json"
+            
+          # Update versionId.json
+          curl -X PUT -H "Content-Type: application/json" \
+            -d "$VERSION_CODE" \
+            "https://lifeosca.asia-southeast1.firebasedatabase.app/versionId.json"
+        fi
+
