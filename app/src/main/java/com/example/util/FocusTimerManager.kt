@@ -2493,7 +2493,18 @@ object FocusTimerManager {
 
             // Timer display text view (middle)
             val textView = TextView(context).apply {
-                text = formatTime(if (isStopwatchActive.value) stopwatchSeconds.value else timerSecondsLeft.value)
+                val displaySecs = if (!isFocusPhase.value) {
+                    timerSecondsLeft.value
+                } else if (isStopwatchActive.value) {
+                    stopwatchSeconds.value
+                } else if (isTimerRunning.value) {
+                    timerSecondsLeft.value
+                } else if (!isTabFocusTimerSelected.value) {
+                    stopwatchSeconds.value
+                } else {
+                    timerSecondsLeft.value
+                }
+                text = formatTime(displaySecs)
                 setTextColor(android.graphics.Color.WHITE)
                 textSize = textSizeVal
                 gravity = Gravity.CENTER
@@ -3006,15 +3017,15 @@ object FocusTimerManager {
             }
 
             val displaySeconds = if (!isFocusPhase.value) {
-                timerSecondsLeft.value // Show break countdown
-            } else if (isTimerRunning.value) {
-                timerSecondsLeft.value // Show work countdown
+                timerSecondsLeft.value // Show break countdown (both Pomodoro and Stopwatch break)
             } else if (isStopwatchActive.value) {
-                stopwatchSeconds.value // Show stopwatch active count up
-            } else if (wasStartedFromStopwatch.value) {
-                timerSecondsLeft.value // Break countdown
+                stopwatchSeconds.value
+            } else if (isTimerRunning.value) {
+                timerSecondsLeft.value
+            } else if (!isTabFocusTimerSelected.value) {
+                stopwatchSeconds.value
             } else {
-                if (!isTabFocusTimerSelected.value) stopwatchSeconds.value else timerSecondsLeft.value
+                timerSecondsLeft.value
             }
             tvTimerText?.let { textView ->
                 textView.text = formatTime(displaySeconds)
@@ -3474,7 +3485,11 @@ object FocusTimerManager {
         val h = seconds / 3600
         val mins = (seconds % 3600) / 60
         val secs = seconds % 60
-        return String.format(java.util.Locale.US, "%d:%02d:%02d", h, mins, secs)
+        return if (h > 0) {
+            String.format(java.util.Locale.US, "%d:%02d:%02d", h, mins, secs)
+        } else {
+            String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+        }
     }
 
     private fun dpToPx(context: Context, dp: Float): Int {
