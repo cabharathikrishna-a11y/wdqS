@@ -23,6 +23,160 @@ object AppBlockHelper {
     private const val PREFIX_SESSION_EXPIRY = "session_expiry_"
     private const val PREFIX_DAILY_BYPASS = "daily_bypass_"
 
+    // In-memory cache for ultra-fast accessibility checks without disk I/O
+    @Volatile private var isCacheInitialized = false
+    private val cachedBlockedApps = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val cachedStrictBlockedPackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    
+    @Volatile private var cachedStrictModeEnabled = false
+    
+    // Instagram selective blocking cache
+    @Volatile private var cachedIgUseSelective = true
+    @Volatile private var cachedIgReelsBlocked = true
+    @Volatile private var cachedIgStoriesBlocked = true
+    @Volatile private var cachedIgExploreBlocked = true
+    @Volatile private var cachedIgAllowSharedReels = true
+    @Volatile private var cachedIgFeedScrollLimit = false
+    @Volatile private var cachedIgReelsMuteAudio = true
+    @Volatile private var cachedIgReelsLimitMinutes = 0
+
+    // YouTube selective blocking cache
+    @Volatile private var cachedYtUseSelective = true
+    @Volatile private var cachedYtShortsBlocked = true
+    @Volatile private var cachedYtSearchBlocked = false
+    @Volatile private var cachedYtCommentsBlocked = false
+    @Volatile private var cachedYtOnlyAllowApprovedChannels = false
+    @Volatile private var cachedYtApprovedChannels = ""
+
+    // Snapchat selective blocking cache
+    @Volatile private var cachedSnapUseSelective = true
+    @Volatile private var cachedSnapDiscoverBlocked = true
+    @Volatile private var cachedSnapSpotlightBlocked = true
+    @Volatile private var cachedSnapMapBlocked = false
+
+    // Facebook selective blocking cache
+    @Volatile private var cachedFbUseSelective = true
+    @Volatile private var cachedFbWatchBlocked = true
+    @Volatile private var cachedFbStoriesBlocked = true
+
+    @Synchronized
+    fun initializeCache(context: Context) {
+        if (isCacheInitialized) return
+        
+        val appContext = context.applicationContext
+        
+        // Load block apps
+        val blockPrefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedBlock = blockPrefs.getStringSet(KEY_BLOCKED_APPS, null) ?: DEFAULT_BLOCKED_APPS
+        cachedBlockedApps.clear()
+        cachedBlockedApps.addAll(savedBlock)
+        
+        // Load strict mode prefs
+        val strictPrefs = appContext.getSharedPreferences("strict_mode_prefs", Context.MODE_PRIVATE)
+        cachedStrictModeEnabled = strictPrefs.getBoolean("strict_mode_enabled", false)
+        val savedStrict = strictPrefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
+        cachedStrictBlockedPackages.clear()
+        cachedStrictBlockedPackages.addAll(savedStrict)
+
+        // Load Instagram prefs
+        val igPrefs = appContext.getSharedPreferences("instagram_blocker_prefs", Context.MODE_PRIVATE)
+        cachedIgUseSelective = igPrefs.getBoolean("ig_use_selective_blocking", true)
+        cachedIgReelsBlocked = igPrefs.getBoolean("ig_reels_blocked", true)
+        cachedIgStoriesBlocked = igPrefs.getBoolean("ig_stories_blocked", true)
+        cachedIgExploreBlocked = igPrefs.getBoolean("ig_explore_blocked", true)
+        cachedIgAllowSharedReels = igPrefs.getBoolean("ig_allow_shared_reels", true)
+        cachedIgFeedScrollLimit = igPrefs.getBoolean("ig_feed_scroll_limit", false)
+        cachedIgReelsMuteAudio = igPrefs.getBoolean("ig_reels_mute_audio", true)
+        cachedIgReelsLimitMinutes = igPrefs.getInt("ig_reels_limit_minutes", 0)
+
+        // Load YouTube prefs
+        val ytPrefs = appContext.getSharedPreferences("youtube_blocker_prefs", Context.MODE_PRIVATE)
+        cachedYtUseSelective = ytPrefs.getBoolean("yt_use_selective_blocking", true)
+        cachedYtShortsBlocked = ytPrefs.getBoolean("yt_shorts_blocked", true)
+        cachedYtSearchBlocked = ytPrefs.getBoolean("yt_search_blocked", false)
+        cachedYtCommentsBlocked = ytPrefs.getBoolean("yt_comments_blocked", false)
+        cachedYtOnlyAllowApprovedChannels = ytPrefs.getBoolean("yt_only_allow_approved_channels", false)
+        cachedYtApprovedChannels = ytPrefs.getString("yt_approved_channels", "") ?: ""
+
+        // Load Snapchat prefs
+        val snapPrefs = appContext.getSharedPreferences("snapchat_blocker_prefs", Context.MODE_PRIVATE)
+        cachedSnapUseSelective = snapPrefs.getBoolean("snap_use_selective_blocking", true)
+        cachedSnapDiscoverBlocked = snapPrefs.getBoolean("snap_discover_blocked", true)
+        cachedSnapSpotlightBlocked = snapPrefs.getBoolean("snap_spotlight_blocked", true)
+        cachedSnapMapBlocked = snapPrefs.getBoolean("snap_map_blocked", false)
+
+        // Load Facebook prefs
+        val fbPrefs = appContext.getSharedPreferences("facebook_blocker_prefs", Context.MODE_PRIVATE)
+        cachedFbUseSelective = fbPrefs.getBoolean("fb_use_selective_blocking", true)
+        cachedFbWatchBlocked = fbPrefs.getBoolean("fb_watch_blocked", true)
+        cachedFbStoriesBlocked = fbPrefs.getBoolean("fb_stories_blocked", true)
+
+        // Register SharedPreferences listeners so the cache stays in sync dynamically
+        blockPrefs.registerOnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_BLOCKED_APPS) {
+                val updated = blockPrefs.getStringSet(KEY_BLOCKED_APPS, null) ?: DEFAULT_BLOCKED_APPS
+                cachedBlockedApps.clear()
+                cachedBlockedApps.addAll(updated)
+            }
+        }
+
+        strictPrefs.registerOnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "strict_mode_enabled" -> {
+                    cachedStrictModeEnabled = strictPrefs.getBoolean("strict_mode_enabled", false)
+                }
+                "blocked_packages" -> {
+                    val updated = strictPrefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
+                    cachedStrictBlockedPackages.clear()
+                    cachedStrictBlockedPackages.addAll(updated)
+                }
+            }
+        }
+
+        igPrefs.registerOnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "ig_use_selective_blocking" -> cachedIgUseSelective = igPrefs.getBoolean("ig_use_selective_blocking", true)
+                "ig_reels_blocked" -> cachedIgReelsBlocked = igPrefs.getBoolean("ig_reels_blocked", true)
+                "ig_stories_blocked" -> cachedIgStoriesBlocked = igPrefs.getBoolean("ig_stories_blocked", true)
+                "ig_explore_blocked" -> cachedIgExploreBlocked = igPrefs.getBoolean("ig_explore_blocked", true)
+                "ig_allow_shared_reels" -> cachedIgAllowSharedReels = igPrefs.getBoolean("ig_allow_shared_reels", true)
+                "ig_feed_scroll_limit" -> cachedIgFeedScrollLimit = igPrefs.getBoolean("ig_feed_scroll_limit", false)
+                "ig_reels_mute_audio" -> cachedIgReelsMuteAudio = igPrefs.getBoolean("ig_reels_mute_audio", true)
+                "ig_reels_limit_minutes" -> cachedIgReelsLimitMinutes = igPrefs.getInt("ig_reels_limit_minutes", 0)
+            }
+        }
+
+        ytPrefs.registerOnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "yt_use_selective_blocking" -> cachedYtUseSelective = ytPrefs.getBoolean("yt_use_selective_blocking", true)
+                "yt_shorts_blocked" -> cachedYtShortsBlocked = ytPrefs.getBoolean("yt_shorts_blocked", true)
+                "yt_search_blocked" -> cachedYtSearchBlocked = ytPrefs.getBoolean("yt_search_blocked", false)
+                "yt_comments_blocked" -> cachedYtCommentsBlocked = ytPrefs.getBoolean("yt_comments_blocked", false)
+                "yt_only_allow_approved_channels" -> cachedYtOnlyAllowApprovedChannels = ytPrefs.getBoolean("yt_only_allow_approved_channels", false)
+                "yt_approved_channels" -> cachedYtApprovedChannels = ytPrefs.getString("yt_approved_channels", "") ?: ""
+            }
+        }
+
+        snapPrefs.registerOnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "snap_use_selective_blocking" -> cachedSnapUseSelective = snapPrefs.getBoolean("snap_use_selective_blocking", true)
+                "snap_discover_blocked" -> cachedSnapDiscoverBlocked = snapPrefs.getBoolean("snap_discover_blocked", true)
+                "snap_spotlight_blocked" -> cachedSnapSpotlightBlocked = snapPrefs.getBoolean("snap_spotlight_blocked", true)
+                "snap_map_blocked" -> cachedSnapMapBlocked = snapPrefs.getBoolean("snap_map_blocked", false)
+            }
+        }
+
+        fbPrefs.registerOnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "fb_use_selective_blocking" -> cachedFbUseSelective = fbPrefs.getBoolean("fb_use_selective_blocking", true)
+                "fb_watch_blocked" -> cachedFbWatchBlocked = fbPrefs.getBoolean("fb_watch_blocked", true)
+                "fb_stories_blocked" -> cachedFbStoriesBlocked = fbPrefs.getBoolean("fb_stories_blocked", true)
+            }
+        }
+
+        isCacheInitialized = true
+    }
+
     // Default social apps
     val DEFAULT_BLOCKED_APPS = setOf("com.instagram.android", "com.snapchat.android")
 
@@ -295,9 +449,11 @@ object AppBlockHelper {
     }
 
     fun isPackageBlockedInStrictMode(context: Context, packageName: String): Boolean {
+        if (!isCacheInitialized) {
+            initializeCache(context)
+        }
         // Strict mode only blocks apps selected in blocks and screen limits
-        val blockedApps = getBlockedApps(context)
-        if (!blockedApps.contains(packageName)) {
+        if (!cachedStrictBlockedPackages.contains(packageName)) {
             return false
         }
 
@@ -356,9 +512,13 @@ object AppBlockHelper {
         return true
     }
 
+    fun isFocusGuardEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        return prefs.getBoolean("focus_guard_enabled", true)
+    }
+
     fun checkForegroundAppAndBlockIfNeeded(context: Context, packageName: String) {
-        // Focus Guard has been disabled for now
-        return
+        if (!isFocusGuardEnabled(context)) return
         val isFocusing = (FocusTimerManager.isTimerRunning.value || FocusTimerManager.isStopwatchActive.value) && FocusTimerManager.isFocusPhase.value
         if (!isFocusing) return
 
@@ -411,8 +571,7 @@ object AppBlockHelper {
     }
 
     fun checkForegroundAppAndBlockIfNeeded(context: Context) {
-        // Focus Guard has been disabled for now
-        return
+        if (!isFocusGuardEnabled(context)) return
         val isFocusing = (FocusTimerManager.isTimerRunning.value || FocusTimerManager.isStopwatchActive.value) && FocusTimerManager.isFocusPhase.value
         if (!isFocusing) return
 
@@ -538,9 +697,10 @@ object AppBlockHelper {
 
         try {
             val jsonArray = JSONArray(listStr)
-            if (jsonArray.length() == 0) return
+            val totalCount = jsonArray.length()
+            if (totalCount == 0) return
 
-            Log.d("AppBlockHelper", "Releasing ${jsonArray.length()} blocked notifications!")
+            Log.d("AppBlockHelper", "Releasing $totalCount blocked notifications!")
             val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             
             // Ensure notification channel exists
@@ -555,8 +715,8 @@ object AppBlockHelper {
 
             val pm = context.packageManager
 
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
+            if (totalCount == 1) {
+                val obj = jsonArray.getJSONObject(0)
                 val pkg = obj.optString("packageName", "")
                 val title = obj.optString("title", "Notification")
                 val text = obj.optString("text", "")
@@ -578,7 +738,39 @@ object AppBlockHelper {
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)
 
                 // Notify with unique ID
-                val notificationId = (System.currentTimeMillis() % 1000000).toInt() + i
+                val notificationId = (System.currentTimeMillis() % 1000000).toInt()
+                notificationManager.notify(notificationId, builder.build())
+            } else {
+                // Bundle them into a single summary "InboxStyle" notification
+                val inboxStyle = NotificationCompat.InboxStyle()
+                    .setBigContentTitle("$totalCount Missed Notifications")
+                    .setSummaryText("Focus Guard Digest")
+
+                for (i in 0 until totalCount) {
+                    val obj = jsonArray.getJSONObject(i)
+                    val pkg = obj.optString("packageName", "")
+                    val title = obj.optString("title", "Notification")
+                    val text = obj.optString("text", "")
+                    
+                    val appLabel = try {
+                        val appInfo = pm.getApplicationInfo(pkg, 0)
+                        pm.getApplicationLabel(appInfo).toString()
+                    } catch (e: Exception) {
+                        pkg.substringAfterLast('.')
+                    }
+
+                    inboxStyle.addLine("$appLabel: $title - $text")
+                }
+
+                val builder = NotificationCompat.Builder(context, channelId)
+                    .setSmallIcon(com.example.R.drawable.ic_launcher_foreground)
+                    .setContentTitle("$totalCount Missed Notifications")
+                    .setContentText("Expand to see what you missed during the focus block.")
+                    .setStyle(inboxStyle)
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+
+                val notificationId = (System.currentTimeMillis() % 1000000).toInt()
                 notificationManager.notify(notificationId, builder.build())
             }
 
@@ -594,67 +786,83 @@ object AppBlockHelper {
     }
 
     fun isIgSelectiveBlockingEnabled(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_use_selective_blocking", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgUseSelective
     }
 
     fun setIgSelectiveBlockingEnabled(context: Context, enabled: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_use_selective_blocking", enabled).apply()
+        cachedIgUseSelective = enabled
     }
 
     fun isIgReelsBlocked(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_reels_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgReelsBlocked
     }
 
     fun setIgReelsBlocked(context: Context, blocked: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_reels_blocked", blocked).apply()
+        cachedIgReelsBlocked = blocked
     }
 
     fun isIgStoriesBlocked(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_stories_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgStoriesBlocked
     }
 
     fun setIgStoriesBlocked(context: Context, blocked: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_stories_blocked", blocked).apply()
+        cachedIgStoriesBlocked = blocked
     }
 
     fun isIgExploreBlocked(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_explore_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgExploreBlocked
     }
 
     fun setIgExploreBlocked(context: Context, blocked: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_explore_blocked", blocked).apply()
+        cachedIgExploreBlocked = blocked
     }
 
     fun isIgAllowSharedReels(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_allow_shared_reels", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgAllowSharedReels
     }
 
     fun setIgAllowSharedReels(context: Context, allowed: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_allow_shared_reels", allowed).apply()
+        cachedIgAllowSharedReels = allowed
     }
 
     fun isIgFeedScrollLimit(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_feed_scroll_limit", false)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgFeedScrollLimit
     }
 
     fun setIgFeedScrollLimit(context: Context, limited: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_feed_scroll_limit", limited).apply()
+        cachedIgFeedScrollLimit = limited
     }
 
     fun isIgReelsMuteAudio(context: Context): Boolean {
-        return getInstagramPrefs(context).getBoolean("ig_reels_mute_audio", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgReelsMuteAudio
     }
 
     fun setIgReelsMuteAudio(context: Context, mute: Boolean) {
         getInstagramPrefs(context).edit().putBoolean("ig_reels_mute_audio", mute).apply()
+        cachedIgReelsMuteAudio = mute
     }
 
     fun getIgReelsLimitMinutes(context: Context): Int {
-        return getInstagramPrefs(context).getInt("ig_reels_limit_minutes", 0)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedIgReelsLimitMinutes
     }
 
     fun setIgReelsLimitMinutes(context: Context, minutes: Int) {
         getInstagramPrefs(context).edit().putInt("ig_reels_limit_minutes", minutes).apply()
+        cachedIgReelsLimitMinutes = minutes
     }
 
     // YouTube Advanced Blocker Helpers
@@ -663,51 +871,63 @@ object AppBlockHelper {
     }
 
     fun isYtSelectiveBlockingEnabled(context: Context): Boolean {
-        return getYoutubePrefs(context).getBoolean("yt_use_selective_blocking", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedYtUseSelective
     }
 
     fun setYtSelectiveBlockingEnabled(context: Context, enabled: Boolean) {
         getYoutubePrefs(context).edit().putBoolean("yt_use_selective_blocking", enabled).apply()
+        cachedYtUseSelective = enabled
     }
 
     fun isYtShortsBlocked(context: Context): Boolean {
-        return getYoutubePrefs(context).getBoolean("yt_shorts_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedYtShortsBlocked
     }
 
     fun setYtShortsBlocked(context: Context, blocked: Boolean) {
         getYoutubePrefs(context).edit().putBoolean("yt_shorts_blocked", blocked).apply()
+        cachedYtShortsBlocked = blocked
     }
 
     fun isYtSearchBlocked(context: Context): Boolean {
-        return getYoutubePrefs(context).getBoolean("yt_search_blocked", false)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedYtSearchBlocked
     }
 
     fun setYtSearchBlocked(context: Context, blocked: Boolean) {
         getYoutubePrefs(context).edit().putBoolean("yt_search_blocked", blocked).apply()
+        cachedYtSearchBlocked = blocked
     }
 
     fun isYtCommentsBlocked(context: Context): Boolean {
-        return getYoutubePrefs(context).getBoolean("yt_comments_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedYtCommentsBlocked
     }
 
     fun setYtCommentsBlocked(context: Context, blocked: Boolean) {
         getYoutubePrefs(context).edit().putBoolean("yt_comments_blocked", blocked).apply()
+        cachedYtCommentsBlocked = blocked
     }
 
     fun isYtOnlyAllowApprovedChannels(context: Context): Boolean {
-        return getYoutubePrefs(context).getBoolean("yt_only_approved_channels", false)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedYtOnlyAllowApprovedChannels
     }
 
     fun setYtOnlyAllowApprovedChannels(context: Context, enabled: Boolean) {
-        getYoutubePrefs(context).edit().putBoolean("yt_only_approved_channels", enabled).apply()
+        getYoutubePrefs(context).edit().putBoolean("yt_only_allow_approved_channels", enabled).apply()
+        cachedYtOnlyAllowApprovedChannels = enabled
     }
 
     fun getYtApprovedChannels(context: Context): String {
-        return getYoutubePrefs(context).getString("yt_approved_channels", "Marques Brownlee, Kurzgesagt, TEDx") ?: "Marques Brownlee, Kurzgesagt, TEDx"
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedYtApprovedChannels
     }
 
     fun setYtApprovedChannels(context: Context, channels: String) {
         getYoutubePrefs(context).edit().putString("yt_approved_channels", channels).apply()
+        cachedYtApprovedChannels = channels
     }
 
     // Snapchat Advanced Blocker Helpers
@@ -716,35 +936,43 @@ object AppBlockHelper {
     }
 
     fun isSnapSelectiveBlockingEnabled(context: Context): Boolean {
-        return getSnapchatPrefs(context).getBoolean("snap_use_selective_blocking", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedSnapUseSelective
     }
 
     fun setSnapSelectiveBlockingEnabled(context: Context, enabled: Boolean) {
         getSnapchatPrefs(context).edit().putBoolean("snap_use_selective_blocking", enabled).apply()
+        cachedSnapUseSelective = enabled
     }
 
     fun isSnapSpotlightBlocked(context: Context): Boolean {
-        return getSnapchatPrefs(context).getBoolean("snap_spotlight_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedSnapSpotlightBlocked
     }
 
     fun setSnapSpotlightBlocked(context: Context, blocked: Boolean) {
         getSnapchatPrefs(context).edit().putBoolean("snap_spotlight_blocked", blocked).apply()
+        cachedSnapSpotlightBlocked = blocked
     }
 
     fun isSnapMapBlocked(context: Context): Boolean {
-        return getSnapchatPrefs(context).getBoolean("snap_map_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedSnapMapBlocked
     }
 
     fun setSnapMapBlocked(context: Context, blocked: Boolean) {
         getSnapchatPrefs(context).edit().putBoolean("snap_map_blocked", blocked).apply()
+        cachedSnapMapBlocked = blocked
     }
 
     fun isSnapDiscoverBlocked(context: Context): Boolean {
-        return getSnapchatPrefs(context).getBoolean("snap_discover_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedSnapDiscoverBlocked
     }
 
     fun setSnapDiscoverBlocked(context: Context, blocked: Boolean) {
         getSnapchatPrefs(context).edit().putBoolean("snap_discover_blocked", blocked).apply()
+        cachedSnapDiscoverBlocked = blocked
     }
 
     // Facebook Advanced Blocker Helpers
@@ -753,11 +981,13 @@ object AppBlockHelper {
     }
 
     fun isFbSelectiveBlockingEnabled(context: Context): Boolean {
-        return getFacebookPrefs(context).getBoolean("fb_use_selective_blocking", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedFbUseSelective
     }
 
     fun setFbSelectiveBlockingEnabled(context: Context, enabled: Boolean) {
         getFacebookPrefs(context).edit().putBoolean("fb_use_selective_blocking", enabled).apply()
+        cachedFbUseSelective = enabled
     }
 
     fun isFbReelsBlocked(context: Context): Boolean {
@@ -769,19 +999,23 @@ object AppBlockHelper {
     }
 
     fun isFbWatchBlocked(context: Context): Boolean {
-        return getFacebookPrefs(context).getBoolean("fb_watch_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedFbWatchBlocked
     }
 
     fun setFbWatchBlocked(context: Context, blocked: Boolean) {
         getFacebookPrefs(context).edit().putBoolean("fb_watch_blocked", blocked).apply()
+        cachedFbWatchBlocked = blocked
     }
 
     fun isFbStoriesBlocked(context: Context): Boolean {
-        return getFacebookPrefs(context).getBoolean("fb_stories_blocked", true)
+        if (!isCacheInitialized) initializeCache(context)
+        return cachedFbStoriesBlocked
     }
 
     fun setFbStoriesBlocked(context: Context, blocked: Boolean) {
         getFacebookPrefs(context).edit().putBoolean("fb_stories_blocked", blocked).apply()
+        cachedFbStoriesBlocked = blocked
     }
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {

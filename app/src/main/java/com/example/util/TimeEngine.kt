@@ -26,6 +26,7 @@ object TimeEngine {
                 0L
             }
         }
+        com.example.util.StableTime.init(serverTimeOffsetMs)
         android.util.Log.d("TimeEngine", "NTP initialized from cache: $serverTimeOffsetMs")
         
         try {
@@ -38,6 +39,7 @@ object TimeEngine {
                         val offset = snapshot.getValue(Long::class.java) ?: 0L
                         serverTimeOffsetMs = offset
                         prefs.edit().putLong("firebase_server_time_offset", offset).apply()
+                        com.example.util.StableTime.init(offset)
                         android.util.Log.d("TimeEngine", "NTP serverTimeOffsetMs updated: $serverTimeOffsetMs")
                     }
 
@@ -52,7 +54,7 @@ object TimeEngine {
     }
 
     fun getUniversalTimeMs(): Long {
-        return System.currentTimeMillis() + serverTimeOffsetMs
+        return com.example.util.StableTime.currentTimeMillis()
     }
 
     /**
@@ -156,5 +158,13 @@ object TimeEngine {
         calendar.set(java.util.Calendar.SECOND, 0)
         calendar.set(java.util.Calendar.MILLISECOND, 0)
         return calendar.timeInMillis
+    }
+
+    /**
+     * Standardize time conversion by rounding seconds to the nearest minute.
+     * Example: 24 min 30s -> 25 min; 24 min 29s -> 24 min
+     */
+    fun roundSecondsToMinutes(seconds: Int): Int {
+        return if (seconds > 0) maxOf(1, (seconds + 30) / 60) else 0
     }
 }

@@ -145,68 +145,77 @@ object FocusTimerManager {
 
                     try {
                         addSystemLog(context, "Firebase Sync Started", "FIREBASE_SYNC", "TimerActive=$isTimerActive, StopwatchActive=$isSwActive, Focus=$isFocus, CumSecs=$cumSecs, SwSecs=$swSecs")
-                        val response = com.example.api.FirebaseClient.api.getUser(currentUsername)
-                        if (response.isSuccessful) {
-                            val baseUser = response.body()
-                            if (baseUser != null) {
-                                val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
-                                val todayStr = sdf.format(java.util.Date())
-                                
-                                val todayRecords = focusRecords.value.filter { r -> r.dateString == todayStr || r.dateString.isEmpty() }
+                        
+                        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+                        val todayStr = sdf.format(java.util.Date())
+                        val todayRecords = focusRecords.value.filter { r -> r.dateString == todayStr || r.dateString.isEmpty() }
 
-                                val isRunning = isTimerRunning.value || isStopwatchActive.value
-                                val focusStatus = if (!isFocus) {
-                                    "break"
-                                } else if (isTimerRunning.value || isStopwatchActive.value) {
-                                    "focusing"
-                                } else if (isPaused.value || accumulatedSessionTimeMs.value > 0 || (timerSecondsLeft.value > 0 && timerSecondsLeft.value < timerDurationMinutes.value * 60)) {
-                                    "paused"
-                                } else {
-                                    "idle"
-                                }
-
-                                val myDeviceId = com.example.util.DeviceIdProvider.getDeviceId(context)
-                                val db = com.example.data.AppDatabase.getInstance(context.applicationContext)
-                                val localSession = db.localActiveSessionDao().getActiveSession()
-                                val focusTimerData = if (localSession != null) {
-                                    com.example.api.FocusTimerRemoteData(
-                                        status = focusStatus.uppercase(java.util.Locale.US),
-                                        mode = localSession.mode,
-                                        currentTask = localSession.task_title,
-                                        currentTag = localSession.tag,
-                                        sessionId = localSession.session_id,
-                                        timelineJson = localSession.timeline_json,
-                                        syncSettings = baseUser.focusTimer?.syncSettings,
-                                        commandDevice = myDeviceId
-                                    )
-                                } else {
-                                    baseUser.focusTimer?.copy(status = focusStatus.uppercase(java.util.Locale.US), commandDevice = myDeviceId)
-                                        ?: com.example.api.FocusTimerRemoteData(status = focusStatus.uppercase(java.util.Locale.US), commandDevice = myDeviceId)
-                                }
-
-                                val updatedUser = baseUser.copy(
-                                    isFocusing = isRunning,
-                                    accumulatedTimeMs = accumulatedSessionTimeMs.value,
-                                    lastResumeTimeMs = if (isRunning) lastResumeTimeMs.value else null,
-                                    focusStatus = focusStatus,
-                                    currentTaskTitle = if (isFocus) attachedTaskTitle else null,
-                                    todaysFocusRecords = todayRecords,
-                                    isStopwatchMode = isSwActive || (isPaused.value && wasStartedFromStopwatch.value),
-                                    mode = if (isSwActive || (isPaused.value && wasStartedFromStopwatch.value)) "STOPWATCH" else "POMODORO",
-                                    lastUpdatedTimestamp = System.currentTimeMillis(),
-                                    focusTimer = focusTimerData,
-                                    commandDevice = myDeviceId
-                                )
-                                com.example.api.FirebaseClient.api.putUser(currentUsername, updatedUser)
-                                addSystemLog(context, "Firebase Sync Success", "FIREBASE_SYNC", "User state updated: status=$focusStatus, accumulatedTime=${accumulatedSessionTimeMs.value}")
-                                try {
-                                    com.example.widget.WidgetUpdater.updateAllWidgets(context)
-                                } catch (we: Exception) {
-                                    Log.e("FocusTimerManager", "Widget update failed during firebase sync", we)
-                                }
-                            }
+                        val isRunning = isTimerRunning.value || isStopwatchActive.value
+                        val focusStatus = if (!isFocus) {
+                            "break"
+                        } else if (isTimerRunning.value || isStopwatchActive.value) {
+                            "focusing"
+                        } else if (isPaused.value || accumulatedSessionTimeMs.value > 0 || (timerSecondsLeft.value > 0 && timerSecondsLeft.value < timerDurationMinutes.value * 60)) {
+                            "paused"
                         } else {
-                            addSystemLog(context, "Firebase Sync Failed", "FIREBASE_SYNC", "Server returned error code: ${response.code()}")
+                            "idle"
+                        }
+
+                        val myDeviceId = com.example.util.DeviceIdProvider.getDeviceId(context)
+                        val db = com.example.data.AppDatabase.getInstance(context.applicationContext)
+                        val localSession = db.localActiveSessionDao().getActiveSession()
+
+                        val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
+                        val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
+                        val userRef = database.getReference("users").child(currentUsername)
+
+                        val updates = HashMap<String, Any?>()
+                        updates["isFocusing"] = isRunning
+                        updates["accumulatedTimeMs"] = accumulatedSessionTimeMs.value
+                        updates["lastResumeTimeMs"] = if (isRunning) lastResumeTimeMs.value else null
+                        updates["focusStatus"] = focusStatus
+                        updates["status"] = focusStatus.uppercase(java.util.Locale.US)
+                        updates["currentTaskTitle"] = if (isFocus) attachedTaskTitle else null
+                        updates["isStopwatchMode"] = isSwActive || (isPaused.value && wasStartedFromStopwatch.value)
+                        updates["mode"] = if (isSwActive || (isPaused.value && wasStartedFromStopwatch.value)) "STOPWATCH" else "POMODORO"
+                        updates["lastUpdatedTimestamp"] = System.currentTimeMillis()
+                        updates["commandDevice"] = myDeviceId
+
+                        val recordsList = todayRecords.map { r ->
+                            val map = HashMap<String, Any?>()
+                            map["startTime"] = r.startTime
+                            map["endTime"] = r.endTime
+                            map["taskTitle"] = r.taskTitle
+                            map["durationMinutes"] = r.durationMinutes
+                            map["dateString"] = r.dateString
+                            map["notes"] = r.notes
+                            map["durationSeconds"] = r.durationSeconds
+                            map["tag"] = r.tag
+                            map["id"] = r.id
+                            map
+                        }
+                        updates["todaysFocusRecords"] = recordsList
+
+                        updates["focusTimer/status"] = focusStatus.uppercase(java.util.Locale.US)
+                        updates["focusTimer/commandDevice"] = myDeviceId
+                        if (localSession != null) {
+                            updates["focusTimer/mode"] = localSession.mode
+                            updates["focusTimer/currentTask"] = localSession.task_title
+                            updates["focusTimer/currentTag"] = localSession.tag
+                            updates["focusTimer/sessionId"] = localSession.session_id
+                            updates["focusTimer/timelineJson"] = localSession.timeline_json
+                        } else {
+                            updates["focusTimer/mode"] = if (isSwActive || (isPaused.value && wasStartedFromStopwatch.value)) "STOPWATCH" else "POMODORO"
+                        }
+
+                        val task = userRef.updateChildren(updates)
+                        com.google.android.gms.tasks.Tasks.await(task)
+
+                        addSystemLog(context, "Firebase Sync Success", "FIREBASE_SYNC", "User state updated: status=$focusStatus, accumulatedTime=${accumulatedSessionTimeMs.value}")
+                        try {
+                            com.example.widget.WidgetUpdater.updateAllWidgets(context)
+                        } catch (we: Exception) {
+                            Log.e("FocusTimerManager", "Widget update failed during firebase sync", we)
                         }
                     } catch (e: Exception) {
                         addSystemLog(context, "Firebase Sync Error", "FIREBASE_SYNC", "Error: ${e.message}")
@@ -254,20 +263,6 @@ object FocusTimerManager {
         scope.launch(Dispatchers.IO) {
             try {
                 val myDeviceId = com.example.util.DeviceIdProvider.getDeviceId(context)
-                val response = com.example.api.FirebaseClient.api.getUser(username)
-                val baseUser = if (response.isSuccessful) response.body() else null
-                val userToUpdate = baseUser ?: run {
-                    val cachedName = prefs.getString("user_name_${username}", username)
-                    val cachedNickname = prefs.getString("user_nickname_${username}", username)
-                    val cachedEmoji = prefs.getString("user_emoji_${username}", "🎯")
-                    val cachedPassword = prefs.getString("user_password_${username}", "")
-                    com.example.api.UserRemote(
-                        password = cachedPassword ?: "",
-                        name = cachedName,
-                        nickname = cachedNickname,
-                        emoji = cachedEmoji
-                    )
-                }
 
                 val isTimerActive = _isTimerRunning.value
                 val isSwActive = _isStopwatchActive.value
@@ -320,61 +315,66 @@ object FocusTimerManager {
 
                 val db = com.example.data.AppDatabase.getInstance(context.applicationContext)
                 val localSession = db.localActiveSessionDao().getActiveSession()
-                val focusTimerData = if (localSession != null) {
-                    com.example.api.FocusTimerRemoteData(
-                        status = statusUpper,
-                        mode = localSession.mode,
-                        currentTask = localSession.task_title,
-                        currentTag = localSession.tag,
-                        sessionId = localSession.session_id,
-                        timelineJson = localSession.timeline_json,
-                        syncSettings = userToUpdate.focusTimer?.syncSettings,
-                        commandDevice = myDeviceId
-                    )
+
+                val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
+                val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
+                val userRef = database.getReference("users").child(username)
+
+                val updates = HashMap<String, Any?>()
+                updates["isFocusing"] = isFocusing
+                updates["accumulatedTimeMs"] = _accumulatedSessionTimeMs.value
+                updates["lastResumeTimeMs"] = if (isFocusing) _lastResumeTimeMs.value else null
+                updates["isStopwatchMode"] = resolvedMode == "STOPWATCH"
+                updates["mode"] = resolvedMode
+                updates["lastUpdatedTimestamp"] = ts
+                updates["lastButtonClicked"] = buttonName
+                updates["lastButtonClickedTimestamp"] = ts
+                updates["focusStatus"] = focusStatus
+                updates["status"] = statusUpper
+                updates["commandDevice"] = myDeviceId
+
+                if (shareDetails) {
+                    updates["currentTaskTitle"] = if (isFocusing) currentTaskTitle else null
+                    updates["currentTag"] = if (isFocusing) currentTagStr else null
                 } else {
-                    userToUpdate.focusTimer?.copy(status = statusUpper, mode = resolvedMode, commandDevice = myDeviceId)
-                        ?: com.example.api.FocusTimerRemoteData(status = statusUpper, mode = resolvedMode, commandDevice = myDeviceId)
+                    updates["currentTaskTitle"] = null
+                    updates["currentTag"] = null
                 }
 
-                val updatedUser = if (shareDetails) {
-                    userToUpdate.copy(
-                        isFocusing = isFocusing,
-                        accumulatedTimeMs = _accumulatedSessionTimeMs.value,
-                        lastResumeTimeMs = if (isFocusing) _lastResumeTimeMs.value else null,
-                        currentTaskTitle = if (isFocusing) currentTaskTitle else null,
-                        currentTag = if (isFocusing) currentTagStr else null,
-                        todaysFocusRecords = if (shareHistory) todayRecords else null,
-                        isStopwatchMode = resolvedMode == "STOPWATCH",
-                        mode = resolvedMode,
-                        lastUpdatedTimestamp = ts,
-                        lastButtonClicked = buttonName,
-                        lastButtonClickedTimestamp = ts,
-                        focusStatus = focusStatus,
-                        status = statusUpper,
-                        focusTimer = focusTimerData,
-                        commandDevice = myDeviceId
-                    )
+                if (shareDetails && shareHistory) {
+                    val recordsList = todayRecords.map { r ->
+                        val map = HashMap<String, Any?>()
+                        map["startTime"] = r.startTime
+                        map["endTime"] = r.endTime
+                        map["taskTitle"] = r.taskTitle
+                        map["durationMinutes"] = r.durationMinutes
+                        map["dateString"] = r.dateString
+                        map["notes"] = r.notes
+                        map["durationSeconds"] = r.durationSeconds
+                        map["tag"] = r.tag
+                        map["id"] = r.id
+                        map
+                    }
+                    updates["todaysFocusRecords"] = recordsList
                 } else {
-                    userToUpdate.copy(
-                        isFocusing = isFocusing,
-                        accumulatedTimeMs = _accumulatedSessionTimeMs.value,
-                        lastResumeTimeMs = if (isFocusing) _lastResumeTimeMs.value else null,
-                        currentTaskTitle = null,
-                        currentTag = null,
-                        todaysFocusRecords = null,
-                        isStopwatchMode = resolvedMode == "STOPWATCH",
-                        mode = resolvedMode,
-                        lastUpdatedTimestamp = ts,
-                        lastButtonClicked = buttonName,
-                        lastButtonClickedTimestamp = ts,
-                        focusStatus = focusStatus,
-                        status = statusUpper,
-                        focusTimer = focusTimerData,
-                        commandDevice = myDeviceId
-                    )
+                    updates["todaysFocusRecords"] = null
                 }
 
-                com.example.api.FirebaseClient.api.putUser(username, updatedUser)
+                updates["focusTimer/status"] = statusUpper
+                updates["focusTimer/commandDevice"] = myDeviceId
+                if (localSession != null) {
+                    updates["focusTimer/mode"] = localSession.mode
+                    updates["focusTimer/currentTask"] = localSession.task_title
+                    updates["focusTimer/currentTag"] = localSession.tag
+                    updates["focusTimer/sessionId"] = localSession.session_id
+                    updates["focusTimer/timelineJson"] = localSession.timeline_json
+                } else {
+                    updates["focusTimer/mode"] = resolvedMode
+                }
+
+                val task = userRef.updateChildren(updates)
+                com.google.android.gms.tasks.Tasks.await(task)
+
                 android.util.Log.d("FocusTimerManager", "Successfully reported action $buttonName to Firebase from background/overlay")
             } catch (e: Exception) {
                 android.util.Log.e("FocusTimerManager", "Failed to report action to Firebase from background/overlay: ${e.message}", e)
@@ -1547,6 +1547,7 @@ object FocusTimerManager {
                 }
             }
         }
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
         AlarmScheduler.scheduleTimerEndAlarm(appContext, _timerSecondsLeft.value)
     }
 
@@ -1665,6 +1666,7 @@ object FocusTimerManager {
                 }
             }
         }
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
     }
 
     fun pauseTimer(context: Context) {
@@ -1696,6 +1698,7 @@ object FocusTimerManager {
         KeepAliveService.updateNotification(appContext)
                 syncStateToFirebase(appContext)
         updateOverlayVisibility(appContext)
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
     }
 
     fun persistFocusSession(context: Context, elapsedSecs: Int, isTimer: Boolean): FocusRecord? {
@@ -1757,7 +1760,7 @@ object FocusTimerManager {
             _verifiedSessionStartMs.value = StableTime.currentTimeMillis() - elapsedSecs * 1000L
         }
         
-        val finalMinutes = elapsedSecs / 60
+        val finalMinutes = com.example.util.TimeEngine.roundSecondsToMinutes(elapsedSecs)
         val formatter = java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.getDefault())
         val startStr = formatter.format(java.util.Date(StableTime.currentTimeMillis() - elapsedSecs * 1000L))
         val endStr = formatter.format(java.util.Date())
@@ -1807,31 +1810,45 @@ object FocusTimerManager {
                 withContext(NonCancellable) {
                     firebaseSyncMutex.withLock {
                         try {
-                            val response = com.example.api.FirebaseClient.api.getUser(currentUsername)
-                            if (response.isSuccessful) {
-                                val baseUser = response.body()
-                                if (baseUser != null) {
-                                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
-                                    val todayStr = sdf.format(java.util.Date())
-                                    val completedTodaySeconds = focusRecords.value.sumOf { r ->
-                                        getOverlapSecondsForDate(r, todayStr)
-                                    }
-                                    val todayRecords = focusRecords.value.filter { it.dateString == todayStr || it.dateString.isEmpty() }
-                                    
-                                    val updatedUser = baseUser.copy(
-                                        isFocusing = false,
-                                        accumulatedTimeMs = 0L,
-                                        lastResumeTimeMs = null,
-                                        todaysFocusRecords = todayRecords,
-                                        isStopwatchMode = !isTimer,
-                                        mode = if (isTimer) "POMODORO" else "STOPWATCH",
-                                        lastUpdatedTimestamp = System.currentTimeMillis(),
-                                        focusStatus = "idle"
-                                    )
-                                    com.example.api.FirebaseClient.api.putUser(currentUsername, updatedUser)
-                                    Log.d("FocusTimerManager", "Successfully synced end-event data persistence to Firebase.")
-                                }
+                            val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
+                            val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
+                            val userRef = database.getReference("users").child(currentUsername)
+
+                            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+                            val todayStr = sdf.format(java.util.Date())
+                            val todayRecords = focusRecords.value.filter { it.dateString == todayStr || it.dateString.isEmpty() }
+
+                            val updates = HashMap<String, Any?>()
+                            updates["isFocusing"] = false
+                            updates["accumulatedTimeMs"] = 0L
+                            updates["lastResumeTimeMs"] = null
+                            updates["isStopwatchMode"] = !isTimer
+                            updates["mode"] = if (isTimer) "POMODORO" else "STOPWATCH"
+                            updates["lastUpdatedTimestamp"] = System.currentTimeMillis()
+                            updates["focusStatus"] = "idle"
+                            updates["status"] = "IDLE"
+
+                            val recordsList = todayRecords.map { r ->
+                                val map = HashMap<String, Any?>()
+                                map["startTime"] = r.startTime
+                                map["endTime"] = r.endTime
+                                map["taskTitle"] = r.taskTitle
+                                map["durationMinutes"] = r.durationMinutes
+                                map["dateString"] = r.dateString
+                                map["notes"] = r.notes
+                                map["durationSeconds"] = r.durationSeconds
+                                map["tag"] = r.tag
+                                map["id"] = r.id
+                                map
                             }
+                            updates["todaysFocusRecords"] = recordsList
+
+                            updates["focusTimer/status"] = "IDLE"
+                            updates["focusTimer/mode"] = if (isTimer) "POMODORO" else "STOPWATCH"
+
+                            val task = userRef.updateChildren(updates)
+                            com.google.android.gms.tasks.Tasks.await(task)
+                            Log.d("FocusTimerManager", "Successfully synced end-event data persistence to Firebase.")
                         } catch (e: Exception) {
                             Log.e("FocusTimerManager", "Failed to sync end-event data to Firebase", e)
                         }
@@ -1923,6 +1940,7 @@ object FocusTimerManager {
         KeepAliveService.updateNotification(appContext)
                 syncStateToFirebase(appContext)
         updateOverlayVisibility(appContext)
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
     }
 
     fun takeBreakFromStopwatch(context: Context) {
@@ -2082,6 +2100,7 @@ object FocusTimerManager {
         
         KeepAliveService.start(appContext)
         updateOverlayVisibility(appContext)
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
 
         _lastResumeTimeMs.value = StableTime.currentTimeMillis()
         lastResumeElapsedRealtime = android.os.SystemClock.elapsedRealtime()
@@ -2147,6 +2166,7 @@ object FocusTimerManager {
         KeepAliveService.updateNotification(appContext)
                 syncStateToFirebase(appContext)
         updateOverlayVisibility(appContext)
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
     }
 
     fun resetStopwatch(context: Context, saveSession: Boolean = true) {
@@ -2219,6 +2239,7 @@ object FocusTimerManager {
         KeepAliveService.updateNotification(appContext)
                 syncStateToFirebase(appContext)
         updateOverlayVisibility(appContext)
+        com.example.widget.WidgetUpdater.updateAllWidgets(appContext)
     }
 
     fun alignStateWithRemoteEnd(context: Context) {
@@ -2959,10 +2980,6 @@ object FocusTimerManager {
     }
 
     private fun updateOverlayTextAndState() {
-        appContext?.let {
-            com.example.widget.WidgetUpdater.updateStopwatchWidget(it)
-            com.example.widget.WidgetUpdater.updatePomodoroWidget(it)
-        }
         scope.launch(Dispatchers.Main) {
             overlayView?.let { view ->
                 val wm = windowManager
@@ -3101,13 +3118,13 @@ object FocusTimerManager {
         val record = FocusRecord(startTime, endTime, taskTitle, cappedMinutes, todayStr, notes, cappedSeconds, tag, id = id)
         
         // --- DYNAMIC CAUSALITY GUARD ---
-        val maxAllowed = System.currentTimeMillis() - com.example.util.TimeEngine.getStartOfDayMs()
-        val currentTodayTotal = getTodayFocusSeconds() * 1000L
+        val sessionStart = verifiedSessionStartMs.value ?: (com.example.util.StableTime.currentTimeMillis() - cappedSeconds * 1000L)
+        val maxAllowed = com.example.util.StableTime.currentTimeMillis() - sessionStart
         val newSessionDuration = cappedSeconds * 1000L
-        if (currentTodayTotal + newSessionDuration > maxAllowed) {
+        if (newSessionDuration > maxAllowed + 5000L) {
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             handler.post {
-                Toast.makeText(context, "You cannot record more focus time than has elapsed since midnight.", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "You cannot record more focus time than has elapsed since start.", Toast.LENGTH_LONG).show()
             }
             return null
         }
@@ -3299,18 +3316,33 @@ object FocusTimerManager {
         if (isLoggedIn && !isAdmin && currentUsername != null) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    val response = com.example.api.FirebaseClient.api.getUser(currentUsername)
-                    if (response.isSuccessful && response.body() != null) {
-                        val baseUser = response.body()!!
-                        val todayStr = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
-                        val todayRecords = list.filter { it.dateString == todayStr || it.dateString.isEmpty() }
-                        val updatedUser = baseUser.copy(
-                            todaysFocusRecords = todayRecords,
-                            lastUpdatedTimestamp = System.currentTimeMillis()
-                        )
-                        com.example.api.FirebaseClient.api.putUser(currentUsername, updatedUser)
-                        Log.d("FocusTimerManager", "Successfully pushed revised total focus and list to Firebase after save.")
+                    val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
+                    val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
+                    val userRef = database.getReference("users").child(currentUsername)
+
+                    val todayStr = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                    val todayRecords = list.filter { it.dateString == todayStr || it.dateString.isEmpty() }
+
+                    val updates = HashMap<String, Any?>()
+                    val recordsList = todayRecords.map { r ->
+                        val map = HashMap<String, Any?>()
+                        map["startTime"] = r.startTime
+                        map["endTime"] = r.endTime
+                        map["taskTitle"] = r.taskTitle
+                        map["durationMinutes"] = r.durationMinutes
+                        map["dateString"] = r.dateString
+                        map["notes"] = r.notes
+                        map["durationSeconds"] = r.durationSeconds
+                        map["tag"] = r.tag
+                        map["id"] = r.id
+                        map
                     }
+                    updates["todaysFocusRecords"] = recordsList
+                    updates["lastUpdatedTimestamp"] = System.currentTimeMillis()
+
+                    val task = userRef.updateChildren(updates)
+                    com.google.android.gms.tasks.Tasks.await(task)
+                    Log.d("FocusTimerManager", "Successfully pushed revised total focus and list to Firebase after save.")
                 } catch (e: Exception) {
                     Log.e("FocusTimerManager", "Failed to push revised total focus to Firebase", e)
                 }

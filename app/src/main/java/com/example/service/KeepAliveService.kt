@@ -28,6 +28,8 @@ import com.google.firebase.database.DatabaseReference
 import com.example.ui.FocusRecord
 import com.example.api.UserRemote
 import com.example.api.BellSignal
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 
 class KeepAliveService : Service() {
 
@@ -49,6 +51,42 @@ class KeepAliveService : Service() {
     private var usersDatabaseReference: DatabaseReference? = null
     private var bellsValueEventListener: ValueEventListener? = null
     private var bellsDatabaseReference: DatabaseReference? = null
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
+    private fun acquireWakeLock() {
+        if (wakeLock == null) {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            wakeLock = powerManager?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "LifeOS::KeepAliveWakeLock")?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        wakeLock?.let { lock ->
+            if (!lock.isHeld) {
+                try {
+                    // Specify a maximum safety ceiling of 4 hours to prevent permanent zombie locks
+                    lock.acquire(4 * 60 * 60 * 1000L)
+                    Log.d("KeepAliveService", "WakeLock acquired with 4-hour safety timeout")
+                } catch (e: Exception) {
+                    Log.e("KeepAliveService", "Failed to acquire WakeLock", e)
+                }
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { lock ->
+                if (lock.isHeld) {
+                    lock.release()
+                    Log.d("KeepAliveService", "WakeLock released successfully")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("KeepAliveService", "Failed to release WakeLock safely", e)
+        } finally {
+            wakeLock = null
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -67,6 +105,28 @@ class KeepAliveService : Service() {
             startForegroundSafe(NOTIFICATION_ID, initialNotification)
         } catch (e: Exception) {
             Log.e("KeepAliveService", "Failed to start service in foreground in onCreate: ${e.message}", e)
+        }
+
+        // Dynamically manage WakeLock: only hold it when a timer or stopwatch is actively running
+        serviceScope.launch {
+            com.example.util.FocusTimerManager.isTimerRunning.collect { isTimerRunning ->
+                val isStopwatchRunning = com.example.util.FocusTimerManager.isStopwatchActive.value
+                if (isTimerRunning || isStopwatchRunning) {
+                    acquireWakeLock()
+                } else {
+                    releaseWakeLock()
+                }
+            }
+        }
+        serviceScope.launch {
+            com.example.util.FocusTimerManager.isStopwatchActive.collect { isStopwatchRunning ->
+                val isTimerRunning = com.example.util.FocusTimerManager.isTimerRunning.value
+                if (isTimerRunning || isStopwatchRunning) {
+                    acquireWakeLock()
+                } else {
+                    releaseWakeLock()
+                }
+            }
         }
 
         // 2. NOW it is safe to do heavy initialization
@@ -1281,23 +1341,27 @@ class KeepAliveService : Service() {
     override fun onDestroy() {
         Log.d("KeepAliveService", "KeepAliveService destroyed")
         try {
-            com.example.util.FocusTimerManager.closeOverlay()
-        } catch (e: Exception) {
-            Log.e("KeepAliveService", "Failed to close overlay in onDestroy: ${e.message}")
-        }
-        try {
-            com.example.api.FirebaseSyncManager.stopPublicHeartbeatLoop()
-            com.example.api.FirebaseSyncManager.stopListening(applicationContext)
-            com.example.api.FirebaseSyncManager.stopListeningToBells()
-            com.example.api.FirebaseSyncManager.stopListeningToFirestoreCommands()
-            usersValueEventListener?.let {
-                usersDatabaseReference?.removeEventListener(it)
+            try {
+                com.example.util.FocusTimerManager.closeOverlay()
+            } catch (e: Exception) {
+                Log.e("KeepAliveService", "Failed to close overlay in onDestroy: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.e("KeepAliveService", "Error removing Firebase listeners in onDestroy: ${e.message}")
+            try {
+                com.example.api.FirebaseSyncManager.stopPublicHeartbeatLoop()
+                com.example.api.FirebaseSyncManager.stopListening(applicationContext)
+                com.example.api.FirebaseSyncManager.stopListeningToBells()
+                com.example.api.FirebaseSyncManager.stopListeningToFirestoreCommands()
+                usersValueEventListener?.let {
+                    usersDatabaseReference?.removeEventListener(it)
+                }
+            } catch (e: Exception) {
+                Log.e("KeepAliveService", "Error removing Firebase listeners in onDestroy: ${e.message}")
+            }
+            serviceJob.cancel()
+        } finally {
+            releaseWakeLock()
+            super.onDestroy()
         }
-        serviceJob.cancel()
-        super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

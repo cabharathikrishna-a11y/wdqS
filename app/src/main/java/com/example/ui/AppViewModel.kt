@@ -1164,12 +1164,12 @@ class AppViewModel(
 
         // Directly save the session in the database and synchronize with the cloud!
         val totalSeconds = elapsedSecs
-        val finalMinutes = if (totalSeconds > 0) maxOf(1, (totalSeconds + 30) / 60) else 0
+        val finalMinutes = com.example.util.TimeEngine.roundSecondsToMinutes(totalSeconds)
 
-        val maxAllowed = System.currentTimeMillis() - com.example.util.TimeEngine.getStartOfDayMs()
-        val currentTodayTotal = com.example.util.FocusTimerManager.getTodayFocusSeconds() * 1000L
+        val sessionStart = sessionStartTimestamp.value ?: (System.currentTimeMillis() - totalSeconds * 1000L)
+        val maxAllowed = System.currentTimeMillis() - sessionStart
         val newSessionDuration = totalSeconds * 1000L
-        if (currentTodayTotal + newSessionDuration <= maxAllowed) {
+        if (newSessionDuration <= maxAllowed + 5000L) {
             addFocusMinutes(finalMinutes)
             if (sessionType == "timer" && finalMinutes >= focusTimerDurationMins.value) {
                 incrementTodayPomos()
@@ -4551,18 +4551,18 @@ class AppViewModel(
         if (totalSeconds <= 0) return
         
         // --- DYNAMIC CAUSALITY GUARD ---
-        val maxAllowed = System.currentTimeMillis() - com.example.util.TimeEngine.getStartOfDayMs()
-        val currentTodayTotal = FocusTimerManager.getTodayFocusSeconds() * 1000L
+        val sessionStart = FocusTimerManager.verifiedSessionStartMs.value ?: (System.currentTimeMillis() - totalSeconds * 1000L)
+        val maxAllowed = System.currentTimeMillis() - sessionStart
         val newSessionDuration = totalSeconds * 1000L
-        if (currentTodayTotal + newSessionDuration > maxAllowed) {
+        if (newSessionDuration > maxAllowed + 5000L) {
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             handler.post {
-                android.widget.Toast.makeText(getApplication(), "You cannot record more focus time than has elapsed since midnight.", android.widget.Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(getApplication(), "You cannot record more focus time than has elapsed since start.", android.widget.Toast.LENGTH_LONG).show()
             }
             return
         }
 
-        val finalMinutes = if (totalSeconds > 0) maxOf(1, (totalSeconds + 30) / 60) else 0
+        val finalMinutes = com.example.util.TimeEngine.roundSecondsToMinutes(totalSeconds)
         
         addFocusMinutes(finalMinutes)
         if (type == "timer" && finalMinutes >= FocusTimerManager.timerDurationMinutes.value) {

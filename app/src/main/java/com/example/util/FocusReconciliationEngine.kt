@@ -86,17 +86,17 @@ object FocusReconciliationEngine {
                 val prunedRecordIds = mutableListOf<String>()
                 
                 if (sorted.isNotEmpty()) {
-                    merged.add(sorted[0])
+                    merged.add(sorted[0].copy())
                     for (i in 1 until sorted.size) {
                         val current = sorted[i]
                         val lastMerged = merged.last()
                         
                         val overlapMs = minOf(lastMerged.end_time_ms, current.end_time_ms) - current.start_time_ms
                         
-                        if (overlapMs > 5 * 60 * 1000L && overlapMs < 15 * 60 * 1000L) {
-                            // Overlap detected and in range! Merge them.
+                        if (overlapMs >= 0L) {
+                            // Overlap detected! Merge them.
                             val newStartTimeMs = minOf(lastMerged.start_time_ms, current.start_time_ms)
-                            val newEndTimeMs = minOf(lastMerged.end_time_ms, current.end_time_ms)
+                            val newEndTimeMs = maxOf(lastMerged.end_time_ms, current.end_time_ms)
                             val newTotalMs = newEndTimeMs - newStartTimeMs
                             
                             val updatedLastMerged = lastMerged.copy(
@@ -113,7 +113,7 @@ object FocusReconciliationEngine {
                             prunedRecordIds.add(current.record_id)
                             Log.w(TAG, "[Phase 2] Overlap detected between ${lastMerged.record_id} and ${current.record_id}. Pruning current.")
                         } else {
-                            merged.add(current)
+                            merged.add(current.copy())
                         }
                     }
                 }

@@ -121,8 +121,11 @@ object HabitStreakHelper {
         thisWeekScheduled.set(Calendar.SECOND, 0)
         thisWeekScheduled.set(Calendar.MILLISECOND, 0)
         
-        while (thisWeekScheduled.get(Calendar.DAY_OF_WEEK) != weeklyDay) {
+        val safeDay = if (weeklyDay in 1..7) weeklyDay else Calendar.SUNDAY
+        var safetyCounter = 0
+        while (thisWeekScheduled.get(Calendar.DAY_OF_WEEK) != safeDay && safetyCounter < 7) {
             thisWeekScheduled.add(Calendar.DATE, -1)
+            safetyCounter++
         }
         
         val thisWeekStr = sdf.format(thisWeekScheduled.time)

@@ -40,51 +40,7 @@ object FirebaseSyncManager {
     }
 
     fun listenToFriends(context: Context, friendUsernames: List<String>) {
-        listenJob?.cancel()
-        listenJob = scope.launch {
-            while (isActive) {
-                try {
-                    val response = FirebaseClient.api.getPublicPresenceList()
-                    if (response.isSuccessful) {
-                        val rawPresences = response.body() ?: emptyMap()
-                        val mappedFriends = mutableMapOf<String, UserRemote>()
-                        
-                        friendUsernames.forEach { friend ->
-                            val presence = rawPresences[friend] ?: PublicPresence(
-                                status = "OFFLINE",
-                                subject = "General Study",
-                                todaySavedFocusMs = 0L,
-                                lastStartTimestampMs = 0L,
-                                online = false
-                            )
-                            
-                            val isFocusing = (presence.status == "FOCUSING")
-                            val userRemote = UserRemote(
-                                password = "stub",
-                                name = friend.replaceFirstChar { it.uppercase() },
-                                nickname = friend.replaceFirstChar { it.uppercase() },
-                                emoji = "👨‍💻",
-                                isFocusing = isFocusing,
-                                accumulatedTimeMs = presence.todaySavedFocusMs ?: 0L,
-                                lastResumeTimeMs = if (isFocusing) (presence.lastStartTimestampMs ?: 0L) else null,
-                                currentTaskTitle = presence.subject ?: "General Study",
-                                todaysFocusRecords = emptyList(), // Avoid double counting
-                                lastUpdatedTimestamp = System.currentTimeMillis(),
-                                focusStatus = presence.status ?: "idle",
-                                currentTag = presence.subject ?: "Study",
-                                isGoogleUser = true,
-                                status = presence.status ?: "idle"
-                            )
-                            mappedFriends[friend] = userRemote
-                        }
-                        _friendsLiveStatus.value = mappedFriends
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.e("FirebaseSyncManager", "Failed to fetch public presence map", e)
-                }
-                delay(5000) // Poll every 5 seconds
-            }
-        }
+        // Disabled: REST polling has been completely disabled in favor of real-time RTDB WebSockets listener (listenToFriendsFocusTimers)
     }
 
     fun pushMyStatus(context: Context, myUsername: String, isFocusing: Boolean, currentTask: String) {
@@ -275,48 +231,44 @@ object FirebaseSyncManager {
                     val lastTimestamp = prefs.getLong("last_processed_bell_timestamp", 0L)
                     
                     if (timestamp > lastTimestamp) {
+                        prefs.edit().putLong("last_processed_bell_timestamp", timestamp).apply()
                         android.util.Log.d("FirebaseSyncManager", "Bell timestamp change detected ($timestamp > $lastTimestamp). Fetching full bells row once.")
                         
                         val fullBellsRef = database.getReference("bells").child(username)
-                        fullBellsRef.get().addOnSuccessListener { fullSnapshot ->
-                            scope.launch {
-                                try {
-                                    if (fullSnapshot.exists()) {
-                                        val senderUsername = fullSnapshot.child("senderUsername").getValue(String::class.java) ?: ""
-                                        val senderDisplayName = fullSnapshot.child("senderDisplayName").getValue(String::class.java) ?: ""
-                                        val isProcessed = fullSnapshot.child("isProcessed").getValue(Boolean::class.java) ?: false
+                        scope.launch {
+                            try {
+                                val fullSnapshot = fullBellsRef.get().awaitTask()
+                                if (fullSnapshot.exists()) {
+                                    val senderUsername = fullSnapshot.child("senderUsername").getValue(String::class.java) ?: ""
+                                    val senderDisplayName = fullSnapshot.child("senderDisplayName").getValue(String::class.java) ?: ""
+                                    val isProcessed = fullSnapshot.child("isProcessed").getValue(Boolean::class.java) ?: false
 
-                                        val signal = BellSignal(
-                                            senderUsername = senderUsername,
-                                            senderDisplayName = senderDisplayName,
-                                            timestamp = timestamp,
-                                            isProcessed = isProcessed
-                                        )
+                                    val signal = BellSignal(
+                                        senderUsername = senderUsername,
+                                        senderDisplayName = senderDisplayName,
+                                        timestamp = timestamp,
+                                        isProcessed = isProcessed
+                                    )
 
-                                        if (!signal.isProcessed && signal.senderUsername != username) {
-                                            prefs.edit().putLong("last_processed_bell_timestamp", timestamp).apply()
+                                    if (!signal.isProcessed && signal.senderUsername != username) {
+                                        // Trigger hardware chime
+                                        FocusTimerManager.playFriendReminderBellSound(context)
 
-                                            // Trigger hardware chime
-                                            FocusTimerManager.playFriendReminderBellSound(context)
+                                        // Trigger visual notification
+                                        showBellNotification(context, signal)
 
-                                            // Trigger visual notification
-                                            showBellNotification(context, signal)
-
-                                            // Immediately flush the cloud inbox to 0 bytes
-                                            try {
-                                                FirebaseClient.api.putBellSignal(username, null)
-                                                android.util.Log.d("FirebaseSyncManager", "Flushed cloud bell inbox to 0 bytes for $username.")
-                                            } catch (writeErr: Exception) {
-                                                android.util.Log.e("FirebaseSyncManager", "Failed to flush cloud bell signal: ${writeErr.message}")
-                                            }
+                                        // Immediately flush the cloud inbox to 0 bytes
+                                        try {
+                                            FirebaseClient.api.putBellSignal(username, null)
+                                            android.util.Log.d("FirebaseSyncManager", "Flushed cloud bell inbox to 0 bytes for $username.")
+                                        } catch (writeErr: Exception) {
+                                            android.util.Log.e("FirebaseSyncManager", "Failed to flush cloud bell signal: ${writeErr.message}")
                                         }
                                     }
-                                } catch (e: Exception) {
-                                    android.util.Log.e("FirebaseSyncManager", "Failed to process full bells row", e)
                                 }
+                            } catch (e: Exception) {
+                                android.util.Log.e("FirebaseSyncManager", "Failed to process full bells row", e)
                             }
-                        }.addOnFailureListener { e ->
-                            android.util.Log.e("FirebaseSyncManager", "Failed to get full bells row", e)
                         }
                     }
                 }
@@ -353,15 +305,16 @@ object FirebaseSyncManager {
             val ref = database.getReference("users").child(username).child("profileLastUpdatedTs")
             profileRef = ref
 
-            ref.get().addOnSuccessListener { snapshot ->
-                prefs.edit().putLong("last_profile_ts_read_time", currentTs).apply()
-                val serverTs = snapshot.getValue(Long::class.java) ?: 0L
-                android.util.Log.d("FirebaseSyncManager", "profileLastUpdatedTs fetched once a day. Server TS: $serverTs")
-                if (serverTs > 0L) {
-                    val localTs = prefs.getLong("last_processed_profile_ts", 0L)
-                    if (serverTs > localTs) {
-                        prefs.edit().putLong("last_processed_profile_ts", serverTs).apply()
-                        scope.launch {
+            scope.launch {
+                try {
+                    val snapshot = ref.get().awaitTask()
+                    prefs.edit().putLong("last_profile_ts_read_time", currentTs).apply()
+                    val serverTs = snapshot.getValue(Long::class.java) ?: 0L
+                    android.util.Log.d("FirebaseSyncManager", "profileLastUpdatedTs fetched once a day. Server TS: $serverTs")
+                    if (serverTs > 0L) {
+                        val localTs = prefs.getLong("last_processed_profile_ts", 0L)
+                        if (serverTs > localTs) {
+                            prefs.edit().putLong("last_processed_profile_ts", serverTs).apply()
                             try {
                                 fetchAndApplyRemoteConfig(context, username, serverTs)
                             } catch (e: Exception) {
@@ -374,9 +327,9 @@ object FirebaseSyncManager {
                             }
                         }
                     }
+                } catch (e: Exception) {
+                    android.util.Log.e("FirebaseSyncManager", "Failed to fetch profileLastUpdatedTs once a day", e)
                 }
-            }.addOnFailureListener { e ->
-                android.util.Log.e("FirebaseSyncManager", "Failed to fetch profileLastUpdatedTs once a day", e)
             }
         } else {
             android.util.Log.d("FirebaseSyncManager", "Skipping profileLastUpdatedTs read: already checked within 24 hours.")
@@ -612,12 +565,14 @@ object FirebaseSyncManager {
         }
     }
 
-    private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(): T = suspendCoroutine { cont ->
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
         addOnCompleteListener { task ->
-            if (task.isSuccessful) {
-                cont.resume(task.result)
-            } else {
-                cont.resumeWithException(task.exception ?: Exception("Task failed"))
+            if (cont.isActive) {
+                if (task.isSuccessful) {
+                    cont.resume(task.result)
+                } else {
+                    cont.resumeWithException(task.exception ?: Exception("Task failed"))
+                }
             }
         }
     }
@@ -665,22 +620,6 @@ object FirebaseSyncManager {
 
         if (!com.example.util.SleepTimeHelper.isInSleepTime(context)) {
             notificationManager.notify(bellNotificationId, bellBuilder.build())
-        }
-    }
-
-    fun triggerProfileUpdated(username: String) {
-        if (username.isBlank()) return
-        try {
-            val rtdb = com.google.firebase.database.FirebaseDatabase.getInstance()
-            rtdb.getReference("users")
-                .child(username)
-                .child("profileLastUpdatedTs")
-                .setValue(com.google.firebase.database.ServerValue.TIMESTAMP)
-                .addOnSuccessListener {
-                    android.util.Log.d("FirebaseSyncManager", "Atomic ping: profileLastUpdatedTs updated.")
-                }
-        } catch (e: Exception) {
-            android.util.Log.e("FirebaseSyncManager", "Failed to update profileLastUpdatedTs", e)
         }
     }
 
@@ -754,14 +693,10 @@ object FirebaseSyncManager {
                 firestore.collection("users").document(username)
                     .collection("settings").document("config")
                     .set(configMap, com.google.firebase.firestore.SetOptions.merge())
-                    .addOnSuccessListener {
-                        android.util.Log.d("FirebaseSyncManager", "Settings config written to Firestore under settings/config.")
-                        triggerProfileUpdated(context, username)
-                        com.example.api.FirebaseClient.triggerSettingsUpdated(context, username)
-                    }
-                    .addOnFailureListener { e ->
-                        android.util.Log.e("FirebaseSyncManager", "Failed to write settings config to Firestore", e)
-                    }
+                    .awaitTask()
+                android.util.Log.d("FirebaseSyncManager", "Settings config written to Firestore under settings/config.")
+                triggerProfileUpdated(context, username)
+                com.example.api.FirebaseClient.triggerSettingsUpdated(context, username)
             } catch (e: Exception) {
                 android.util.Log.e("FirebaseSyncManager", "Error in publishTimerConfigAndSignal", e)
             }
@@ -926,133 +861,72 @@ object FirebaseSyncManager {
         val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
         val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
         
-        val cmdRef = database.getReference("users").child(username).child("focusTimer").child("commandDevice")
-        commandDeviceRef = cmdRef
+        val focusTimerRef = database.getReference("users").child(username).child("focusTimer")
+        commandDeviceRef = focusTimerRef
  
         val myDeviceId = com.example.util.DeviceIdProvider.getDeviceId(context)
  
-        val cmdListener = object : com.google.firebase.database.ValueEventListener {
+        val listener = object : com.google.firebase.database.ValueEventListener {
             override fun onDataChange(snapshot: com.google.firebase.database.DataSnapshot) {
-                val remoteCommandDevice = snapshot.getValue(String::class.java)
-                android.util.Log.d("FirebaseSyncManager", "commandDevice updated in RTDB: $remoteCommandDevice")
+                if (!snapshot.exists()) return
+                
+                val remoteCommandDevice = snapshot.child("commandDevice").getValue(String::class.java)
+                val statusVal = snapshot.child("status").getValue(String::class.java)
+                
+                android.util.Log.d("FirebaseSyncManager", "focusTimer updated: cmdDevice=$remoteCommandDevice, status=$statusVal")
                 
                 val prefs = context.getSharedPreferences("app_prefs", android.content.Context.MODE_PRIVATE)
                 
                 if (remoteCommandDevice != null) {
                     if (remoteCommandDevice == myDeviceId) {
                         prefs.edit().putBoolean("is_command_device", true).apply()
-                        android.util.Log.d("FirebaseSyncManager", "We are the command device ($myDeviceId). Detaching status listener to save bandwidth.")
-                        stopListeningToStatus()
+                        android.util.Log.d("FirebaseSyncManager", "We are the command device ($myDeviceId). Ignoring remote updates to avoid loop.")
+                        stopListeningToSettingsUpdates()
                         lastObservedStatus = null
                     } else {
                         prefs.edit().putBoolean("is_command_device", false).apply()
-                        android.util.Log.d("FirebaseSyncManager", "Another device ($remoteCommandDevice) has taken command. Fetching both focusTimer and devices branches under user $username.")
+                        android.util.Log.d("FirebaseSyncManager", "Another device ($remoteCommandDevice) has taken command. Syncing local state with this snapshot.")
                         
-                        val fullRef = database.getReference("users").child(username).child("focusTimer")
-                        val devicesRef = database.getReference("users").child(username).child("devices")
-                        
-                        fullRef.get().addOnSuccessListener { fullSnapshot ->
-                            devicesRef.get().addOnSuccessListener { devicesSnapshot ->
+                        if (statusVal != null) {
+                            val statusUpper = statusVal.uppercase(java.util.Locale.US)
+                            if (statusUpper != "IDLE" && statusUpper.isNotBlank()) {
+                                android.util.Log.d("FirebaseSyncManager", "Focus session active on other device ($statusVal). Registering settings updates listener.")
+                                listenToSettingsUpdates(context, username)
+                            } else {
+                                android.util.Log.d("FirebaseSyncManager", "Focus session idle on other device. Stopping settings updates listener.")
+                                stopListeningToSettingsUpdates()
+                            }
+                            
+                            val lastStatus = lastObservedStatus
+                            if (lastStatus == null || lastStatus != statusVal) {
+                                lastObservedStatus = statusVal
                                 scope.launch {
-                                    android.util.Log.d("FirebaseSyncManager", "Adopted timer status on command device change for $username. Synced with ${devicesSnapshot.childrenCount} registered devices.")
-                                    processFullFocusTimerSnapshot(context, username, fullSnapshot)
-                                }
-                            }.addOnFailureListener {
-                                scope.launch {
-                                    processFullFocusTimerSnapshot(context, username, fullSnapshot)
+                                    processFullFocusTimerSnapshot(context, username, snapshot)
                                 }
                             }
-                        }.addOnFailureListener { e ->
-                            android.util.Log.e("FirebaseSyncManager", "Failed to fetch focusTimer snapshot on commandDevice change", e)
                         }
-                        
-                        startListeningToStatus(context, username)
                     }
                 } else {
                     prefs.edit().putBoolean("is_command_device", true).apply()
-                    stopListeningToStatus()
+                    stopListeningToSettingsUpdates()
                     lastObservedStatus = null
                 }
             }
  
             override fun onCancelled(error: com.google.firebase.database.DatabaseError) {
-                android.util.Log.e("FirebaseSyncManager", "commandDevice listener cancelled", error.toException())
+                android.util.Log.e("FirebaseSyncManager", "focusTimer listener cancelled", error.toException())
             }
         }
-        commandDeviceListener = cmdListener
-        cmdRef.addValueEventListener(cmdListener)
+        commandDeviceListener = listener
+        focusTimerRef.addValueEventListener(listener)
     }
  
     fun startListeningToStatus(context: Context, username: String) {
-        if (statusRef != null) return // Already listening
-        
-        val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
-        val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
-        val ref = database.getReference("users").child(username).child("focusTimer").child("status")
-        statusRef = ref
-        val listener = object : com.google.firebase.database.ValueEventListener {
-            override fun onDataChange(snapshot: com.google.firebase.database.DataSnapshot) {
-                val statusVal = snapshot.getValue(String::class.java)
-                android.util.Log.d("FirebaseSyncManager", "focusTimer/status updated in RTDB: $statusVal")
-                
-                if (statusVal != null) {
-                    val statusUpper = statusVal.uppercase(java.util.Locale.US)
-                    if (statusUpper != "IDLE" && statusUpper.isNotBlank()) {
-                        android.util.Log.d("FirebaseSyncManager", "Focus session started/active ($statusVal). Registering settings updates listener for $username.")
-                        listenToSettingsUpdates(context, username)
-                    } else {
-                        android.util.Log.d("FirebaseSyncManager", "Focus session is idle. Stopping settings updates listener for $username.")
-                        stopListeningToSettingsUpdates()
-                    }
-
-                    val lastStatus = lastObservedStatus
-                    if (lastStatus == null || lastStatus != statusVal) {
-                        lastObservedStatus = statusVal
-                        android.util.Log.d("FirebaseSyncManager", "Status changed from $lastStatus to $statusVal. Fetching focusTimer and devices branch for $username.")
-                        
-                        val fullRef = database.getReference("users").child(username).child("focusTimer")
-                        val devicesRef = database.getReference("users").child(username).child("devices")
-                        
-                        fullRef.get().addOnSuccessListener { fullSnapshot ->
-                            devicesRef.get().addOnSuccessListener { devicesSnapshot ->
-                                scope.launch {
-                                    android.util.Log.d("FirebaseSyncManager", "Successfully fetched focusTimer and devices snapshots on status change. Calibrating timer status.")
-                                    processFullFocusTimerSnapshot(context, username, fullSnapshot)
-                                }
-                            }.addOnFailureListener {
-                                scope.launch {
-                                    processFullFocusTimerSnapshot(context, username, fullSnapshot)
-                                }
-                            }
-                        }.addOnFailureListener { e ->
-                            android.util.Log.e("FirebaseSyncManager", "Failed to fetch focusTimer snapshot on status change", e)
-                        }
-                    }
-                    
-                    if (statusUpper == "IDLE") {
-                        android.util.Log.d("FirebaseSyncManager", "No timer running (status is IDLE). Going back to listening to commandDevice only.")
-                        stopListeningToStatus()
-                        lastObservedStatus = null
-                    }
-                }
-            }
- 
-            override fun onCancelled(error: com.google.firebase.database.DatabaseError) {
-                android.util.Log.e("FirebaseSyncManager", "status listener cancelled", error.toException())
-            }
-        }
-        ref.addValueEventListener(listener)
-        statusListener = listener
+        // Obsolete: Handled by the unified focusTimer ValueEventListener in listenToMyFocusTimer
     }
-
+ 
     fun stopListeningToStatus() {
-        statusRef?.let { ref ->
-            statusListener?.let { listener ->
-                ref.removeEventListener(listener)
-            }
-        }
-        statusRef = null
-        statusListener = null
+        // Obsolete: Handled by the unified focusTimer ValueEventListener in listenToMyFocusTimer
         stopListeningToSettingsUpdates()
     }
 
@@ -1337,6 +1211,19 @@ object FirebaseSyncManager {
     fun listenToFriendsFocusTimers(context: Context, friendUsernames: List<String>) {
         stopListeningToFriendsFocusTimers()
 
+        // Prune stale keys from lastObservedFriendStatuses memory cache
+        val currentKeys = lastObservedFriendStatuses.keys()
+        while (currentKeys.hasMoreElements()) {
+            val key = currentKeys.nextElement()
+            if (!friendUsernames.contains(key)) {
+                lastObservedFriendStatuses.remove(key)
+            }
+        }
+
+        // Prune live friends state
+        val prunedLiveMap = _friendsLiveStatus.value.filterKeys { friendUsernames.contains(it) }
+        _friendsLiveStatus.value = prunedLiveMap
+
         val url = com.example.api.FirebaseConfig.getDatabaseUrl(context)
         val database = com.google.firebase.database.FirebaseDatabase.getInstance(url)
 
@@ -1353,12 +1240,13 @@ object FirebaseSyncManager {
                         android.util.Log.d("FirebaseSyncManager", "Friend $friend focus status updated: $statusVal. Fetching full row once.")
                         
                         val fullRef = database.getReference("users").child(friend).child("focusTimer")
-                        fullRef.get().addOnSuccessListener { fullSnapshot ->
-                            scope.launch {
-                                processFriendFocusTimerSnapshot(context, friend, fullSnapshot)
+                        scope.launch {
+                            try {
+                                val fullSnapshot = fullRef.get().awaitTask()
+                                processFriendFocusTimerSnapshot(context, friend, fullSnapshot, friendUsernames)
+                            } catch (e: Exception) {
+                                android.util.Log.e("FirebaseSyncManager", "Failed to fetch full focusTimer for friend $friend", e)
                             }
-                        }.addOnFailureListener { e ->
-                            android.util.Log.e("FirebaseSyncManager", "Failed to fetch full focusTimer for friend $friend", e)
                         }
                     }
                 }
@@ -1373,7 +1261,7 @@ object FirebaseSyncManager {
         }
     }
 
-    private suspend fun processFriendFocusTimerSnapshot(context: Context, friend: String, snapshot: com.google.firebase.database.DataSnapshot) {
+    private suspend fun processFriendFocusTimerSnapshot(context: Context, friend: String, snapshot: com.google.firebase.database.DataSnapshot, friendUsernames: List<String>) {
         try {
             if (snapshot.exists()) {
                 val status = snapshot.child("status").getValue(String::class.java) ?: "IDLE"
@@ -1435,7 +1323,7 @@ object FirebaseSyncManager {
                     _friendsLiveStatus.value = currentMap
                     
                     val cleanLiveFriends = currentMap.filterKeys {
-                        it != "madhavan" && it != "shalini" && it != "subash" && it != "maddy"
+                        friendUsernames.contains(it)
                     }
                     com.example.api.FirebaseRepository.updateUsers(cleanLiveFriends)
                 }
@@ -1463,7 +1351,7 @@ object FirebaseSyncManager {
                     _friendsLiveStatus.value = currentMap
                     
                     val cleanLiveFriends = currentMap.filterKeys {
-                        it != "madhavan" && it != "shalini" && it != "subash" && it != "maddy"
+                        friendUsernames.contains(it)
                     }
                     com.example.api.FirebaseRepository.updateUsers(cleanLiveFriends)
                 }

@@ -63,6 +63,9 @@ export class SynchronizationAudit {
         const timestamp = new Date().toISOString();
         const formatted = `[${timestamp}] [AuditEngine] ${message}`;
         this.auditLogs.push(formatted);
+        if (this.auditLogs.length > 1000) {
+            this.auditLogs = this.auditLogs.slice(-500);
+        }
         console.log(formatted);
     }
 
@@ -83,7 +86,11 @@ export class SynchronizationAudit {
         if (!this.rtdbDeltas.has(username)) {
             this.rtdbDeltas.set(username, []);
         }
-        this.rtdbDeltas.get(username)!.push(delta);
+        const deltas = this.rtdbDeltas.get(username)!;
+        deltas.push(delta);
+        if (deltas.length > 500) {
+            this.rtdbDeltas.set(username, deltas.slice(-250));
+        }
 
         this.logEvent(`Logged RTDB delta for user ${username}: Path='${path}', DeltaId='${deltaId}'`);
         return deltaId;

@@ -17,10 +17,10 @@ class NotificationBlockerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
         if (sbn == null) return
-        // Focus Guard has been disabled for now
-        if (true) return
 
         val context = applicationContext
+        if (!AppBlockHelper.isFocusGuardEnabled(context)) return
+
         val packageName = sbn.packageName ?: return
 
         // 1. Check if focusing is active (timer or stopwatch running and we are in focus phase)

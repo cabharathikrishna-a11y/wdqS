@@ -826,14 +826,14 @@ fun TimerConfirmDialogController(
             val totalSeconds = stoppedElapsedSeconds
             if (totalSeconds > 0 && !isAutoSavedSessionActive) {
                 // --- DYNAMIC CAUSALITY GUARD ---
-                val maxAllowed = System.currentTimeMillis() - com.example.util.TimeEngine.getStartOfDayMs()
-                val currentTodayTotal = com.example.util.FocusTimerManager.getTodayFocusSeconds() * 1000L
+                val sessionStart = sessionStartTimestamp ?: (com.example.util.StableTime.currentTimeMillis() - totalSeconds * 1000L)
+                val maxAllowed = com.example.util.StableTime.currentTimeMillis() - sessionStart
                 val newSessionDuration = totalSeconds * 1000L
-                if (currentTodayTotal + newSessionDuration > maxAllowed) {
+                if (newSessionDuration > maxAllowed + 5000L) {
                     return@LaunchedEffect
                 }
 
-                val finalMinutes = if (totalSeconds > 0) maxOf(1, (totalSeconds + 30) / 60) else 0
+                val finalMinutes = com.example.util.TimeEngine.roundSecondsToMinutes(totalSeconds)
                 viewModel.addFocusMinutes(finalMinutes)
                 
                 if (stopSessionType == "timer" && finalMinutes >= focusTimerDurationMins) {
@@ -842,7 +842,7 @@ fun TimerConfirmDialogController(
 
                 val formatter = java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.getDefault())
                 val startStr = sessionStartTimestamp?.let { formatter.format(java.util.Date(it)) }
-                    ?: formatter.format(java.util.Date(System.currentTimeMillis() - totalSeconds * 1000L))
+                    ?: formatter.format(java.util.Date(com.example.util.StableTime.currentTimeMillis() - totalSeconds * 1000L))
                 val endStr = formatter.format(java.util.Date())
                 val taskName = selectedTask?.title ?: "Focus Session"
 
@@ -934,7 +934,7 @@ fun TimerConfirmDialogController(
                 android.widget.Toast.makeText(context, "Duration must be greater than 0 seconds to save!", android.widget.Toast.LENGTH_SHORT).show()
                 return
             }
-            val finalMinutes = if (totalSeconds > 0) maxOf(1, (totalSeconds + 30) / 60) else 0
+            val finalMinutes = com.example.util.TimeEngine.roundSecondsToMinutes(totalSeconds)
 
             if (isAutoSavedSessionActive) {
                 val recordId = autoSavedRecordId
@@ -973,17 +973,17 @@ fun TimerConfirmDialogController(
             } else {
                 if (totalSeconds > 0) {
                     // --- DYNAMIC CAUSALITY GUARD ---
-                    val maxAllowed = System.currentTimeMillis() - com.example.util.TimeEngine.getStartOfDayMs()
-                    val currentTodayTotal = com.example.util.FocusTimerManager.getTodayFocusSeconds() * 1000L
+                    val sessionStart = sessionStartTimestamp ?: (com.example.util.StableTime.currentTimeMillis() - totalSeconds * 1000L)
+                    val maxAllowed = com.example.util.StableTime.currentTimeMillis() - sessionStart
                     val newSessionDuration = totalSeconds * 1000L
-                    if (currentTodayTotal + newSessionDuration <= maxAllowed) {
+                    if (newSessionDuration <= maxAllowed + 5000L) {
                         viewModel.addFocusMinutes(finalMinutes)
                         if (stopSessionType == "timer" && finalMinutes >= focusTimerDurationMins) {
                             viewModel.incrementTodayPomos()
                         }
                         val formatter = java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.getDefault())
                         val startStr = sessionStartTimestamp?.let { formatter.format(java.util.Date(it)) }
-                            ?: formatter.format(java.util.Date(System.currentTimeMillis() - totalSeconds * 1000L))
+                            ?: formatter.format(java.util.Date(com.example.util.StableTime.currentTimeMillis() - totalSeconds * 1000L))
                         val endStr = formatter.format(java.util.Date())
                         val taskName = selectedTask?.title ?: "Focus Session"
 
@@ -1031,7 +1031,7 @@ fun TimerConfirmDialogController(
             com.example.util.FocusTimerManager.setGlobalVerificationRevisedTotalMinutes(com.example.util.FocusTimerManager.getTodayFocusMinutes())
             com.example.util.FocusTimerManager.setGlobalVerificationRevisedTotalSeconds(com.example.util.FocusTimerManager.getTodayFocusSeconds())
             if (com.example.util.FocusTimerManager.verifiedSessionStartMs.value == null) {
-                com.example.util.FocusTimerManager.setVerifiedSessionStartMs(System.currentTimeMillis() - totalSeconds * 1000L)
+                com.example.util.FocusTimerManager.setVerifiedSessionStartMs(com.example.util.StableTime.currentTimeMillis() - totalSeconds * 1000L)
             }
             com.example.util.FocusTimerManager.setShowGlobalVerificationDialog(true)
         }

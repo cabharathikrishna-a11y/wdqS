@@ -23,19 +23,29 @@ object BackgroundMediaManager {
             
             mediaPlayer = MediaPlayer().apply {
                 setDataSource(path)
-                prepare()
-                if (startOffsetMs > 0) {
-                    seekTo(startOffsetMs)
+                setOnPreparedListener { mp ->
+                    if (startOffsetMs > 0) {
+                        mp.seekTo(startOffsetMs)
+                    }
+                    mp.start()
+                    _isPlaying.value = true
+                    Log.d(TAG, "Started playback for: $path from: ${startOffsetMs}ms")
                 }
-                start()
                 setOnCompletionListener {
                     _isPlaying.value = false
                     _currentPlayingPath.value = null
                     onComplete()
                 }
+                setOnErrorListener { _, what, extra ->
+                    Log.e(TAG, "MediaPlayer Error: what=$what, extra=$extra")
+                    _isPlaying.value = false
+                    _currentPlayingPath.value = null
+                    stop()
+                    true
+                }
+                prepareAsync()
             }
-            _isPlaying.value = true
-            Log.d(TAG, "Started playback for: $path from: ${startOffsetMs}ms")
+            Log.d(TAG, "Preparing media asynchronously for: $path")
         } catch (e: Exception) {
             Log.e(TAG, "Error playing media: $path", e)
             _isPlaying.value = false
@@ -74,8 +84,12 @@ object BackgroundMediaManager {
     fun stop() {
         try {
             mediaPlayer?.let {
-                if (it.isPlaying) {
-                    it.stop()
+                try {
+                    if (it.isPlaying) {
+                        it.stop()
+                    }
+                } catch (ex: IllegalStateException) {
+                    // Ignore state conflict during stop
                 }
                 it.release()
             }

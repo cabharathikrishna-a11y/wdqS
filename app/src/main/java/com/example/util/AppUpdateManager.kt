@@ -16,6 +16,9 @@ import com.example.api.FirebaseConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -443,47 +446,62 @@ object AppUpdateManager {
                     "update_config/history.json"
                 )
 
-                for (path in pathsToTry) {
-                    try {
-                        val url = "${com.example.api.FirebaseClient.activeUrl}$path"
-                        val request = Request.Builder().url(url).get().build()
-                        client.newCall(request).execute().use { response ->
-                            if (response.isSuccessful) {
-                                val body = response.body?.string()
-                                if (!body.isNullOrBlank() && body != "null" && !body.contains("\"error\"")) {
-                                    if (path == "update_config.json") {
-                                        val json = JSONObject(body)
-                                        val vId = json.optInt("versionId", json.optInt("version_id", -1))
-                                        val fId = json.optString("apkFileId", json.optString("apk_file_id", ""))
-                                        if (vId > targetVersionCode) {
-                                            targetVersionCode = vId
-                                            apkFileId = if (fId != "null" && fId.isNotEmpty()) fId else null
-                                        }
-                                        
-                                        // Learn owner and repository names dynamically from Firebase
-                                        val owner = json.optString("githubOwner", json.optString("github_owner", ""))
-                                        val repo = json.optString("githubRepo", json.optString("github_repo", ""))
-                                        if (owner.isNotEmpty()) {
-                                            setGithubOwner(context, owner)
-                                            Log.d(TAG, "Dynamically synced GitHub owner from Firebase config: $owner")
-                                        }
-                                        if (repo.isNotEmpty()) {
-                                            setGithubRepo(context, repo)
-                                            Log.d(TAG, "Dynamically synced GitHub repository from Firebase config: $repo")
-                                        }
-                                    }
-                                    
-                                    val historyResult = findHighestVersionInJson(body)
-                                    if (historyResult != null && historyResult.first > targetVersionCode) {
-                                        targetVersionCode = historyResult.first
-                                        apkFileId = historyResult.second
-                                        Log.d(TAG, "Found higher version ${historyResult.first} with file ID ${historyResult.second} from Firebase path: $path")
-                                    }
+                val deferreds = pathsToTry.map { path ->
+                    async(Dispatchers.IO) {
+                        withTimeoutOrNull(3000L) {
+                            try {
+                                val url = "${com.example.api.FirebaseClient.activeUrl}$path"
+                                val request = Request.Builder().url(url).get().build()
+                                client.newCall(request).execute().use { response ->
+                                    if (response.isSuccessful) {
+                                        val body = response.body?.string()
+                                        if (!body.isNullOrBlank() && body != "null" && !body.contains("\"error\"")) {
+                                            body to path
+                                        } else null
+                                    } else null
                                 }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Failed to check Firebase path: $path", e)
+                                null
                             }
                         }
+                    }
+                }
+
+                val results = deferreds.awaitAll().filterNotNull()
+
+                for ((body, path) in results) {
+                    try {
+                        if (path == "update_config.json") {
+                            val json = JSONObject(body)
+                            val vId = json.optInt("versionId", json.optInt("version_id", -1))
+                            val fId = json.optString("apkFileId", json.optString("apk_file_id", ""))
+                            if (vId > targetVersionCode) {
+                                targetVersionCode = vId
+                                apkFileId = if (fId != "null" && fId.isNotEmpty()) fId else null
+                            }
+                            
+                            // Learn owner and repository names dynamically from Firebase
+                            val owner = json.optString("githubOwner", json.optString("github_owner", ""))
+                            val repo = json.optString("githubRepo", json.optString("github_repo", ""))
+                            if (owner.isNotEmpty()) {
+                                setGithubOwner(context, owner)
+                                Log.d(TAG, "Dynamically synced GitHub owner from Firebase config: $owner")
+                            }
+                            if (repo.isNotEmpty()) {
+                                setGithubRepo(context, repo)
+                                Log.d(TAG, "Dynamically synced GitHub repository from Firebase config: $repo")
+                            }
+                        }
+                        
+                        val historyResult = findHighestVersionInJson(body)
+                        if (historyResult != null && historyResult.first > targetVersionCode) {
+                            targetVersionCode = historyResult.first
+                            apkFileId = historyResult.second
+                            Log.d(TAG, "Found higher version ${historyResult.first} with file ID ${historyResult.second} from Firebase path: $path")
+                        }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Failed to check Firebase path: $path", e)
+                        Log.e(TAG, "Failed to parse body for path: $path", e)
                     }
                 }
 
@@ -523,44 +541,58 @@ object AppUpdateManager {
                         "update_config/versions/$targetVersionCode.json",
                         "update_config/history/$targetVersionCode.json"
                     )
-                    for (path in specificPaths) {
-                        try {
-                            val url = "${com.example.api.FirebaseClient.activeUrl}$path"
-                            val request = Request.Builder().url(url).get().build()
-                            client.newCall(request).execute().use { response ->
-                                if (response.isSuccessful) {
-                                    val body = response.body?.string()
-                                    if (!body.isNullOrBlank() && body != "null" && !body.contains("\"error\"")) {
-                                        val trimmed = body.trim()
-                                        if (trimmed.startsWith("{")) {
-                                            val json = JSONObject(trimmed)
-                                            val fId = json.optString("apkFileId", json.optString("apk_file_id", json.optString("fileId", "")))
-                                            if (!fId.isNullOrBlank() && fId != "null") {
-                                                apkFileId = fId
-                                                Log.d(TAG, "Found file ID $apkFileId for target version $targetVersionCode at specific path: $path")
-                                                return@use
-                                            }
-                                        } else if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
-                                            val fId = trimmed.substring(1, trimmed.length - 1)
-                                            if (fId.isNotEmpty() && fId != "null") {
-                                                apkFileId = fId
-                                                Log.d(TAG, "Found direct file ID string $apkFileId for target version $targetVersionCode at specific path: $path")
-                                                return@use
-                                            }
-                                        } else if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
-                                            if (trimmed.isNotEmpty() && trimmed != "null") {
-                                                apkFileId = trimmed
-                                                Log.d(TAG, "Found plain file ID $apkFileId for target version $targetVersionCode at specific path: $path")
-                                                return@use
-                                            }
-                                        }
+
+                    val specificDeferreds = specificPaths.map { path ->
+                        async(Dispatchers.IO) {
+                            withTimeoutOrNull(3000L) {
+                                try {
+                                    val url = "${com.example.api.FirebaseClient.activeUrl}$path"
+                                    val request = Request.Builder().url(url).get().build()
+                                    client.newCall(request).execute().use { response ->
+                                        if (response.isSuccessful) {
+                                            val body = response.body?.string()
+                                            if (!body.isNullOrBlank() && body != "null" && !body.contains("\"error\"")) {
+                                                body to path
+                                            } else null
+                                        } else null
                                     }
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "Failed specific path check $path", e)
+                                    null
+                                }
+                            }
+                        }
+                    }
+
+                    val specificResults = specificDeferreds.awaitAll().filterNotNull()
+                    for ((body, path) in specificResults) {
+                        try {
+                            val trimmed = body.trim()
+                            if (trimmed.startsWith("{")) {
+                                val json = JSONObject(trimmed)
+                                val fId = json.optString("apkFileId", json.optString("apk_file_id", json.optString("fileId", "")))
+                                if (!fId.isNullOrBlank() && fId != "null") {
+                                    apkFileId = fId
+                                    Log.d(TAG, "Found file ID $apkFileId for target version $targetVersionCode at specific path: $path")
+                                    break
+                                }
+                            } else if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                                val fId = trimmed.substring(1, trimmed.length - 1)
+                                if (fId.isNotEmpty() && fId != "null") {
+                                    apkFileId = fId
+                                    Log.d(TAG, "Found direct file ID string $apkFileId for target version $targetVersionCode at specific path: $path")
+                                    break
+                                }
+                            } else if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
+                                if (trimmed.isNotEmpty() && trimmed != "null") {
+                                    apkFileId = trimmed
+                                    Log.d(TAG, "Found plain file ID $apkFileId for target version $targetVersionCode at specific path: $path")
+                                    break
                                 }
                             }
                         } catch (e: Exception) {
-                            Log.e(TAG, "Failed specific path check $path", e)
+                            Log.e(TAG, "Failed parsing specific path result for $path", e)
                         }
-                        if (apkFileId != null) break
                     }
                 }
 
@@ -1323,8 +1355,8 @@ object AppUpdateManager {
                     }
                 }
 
-                // Obtain File URI using our com.example.fileprovider
-                val authority = "com.example.fileprovider"
+                // Obtain File URI dynamically from packageName to avoid FileProvider conflicts with other packages or flavor package names
+                val authority = "${context.packageName}.fileprovider"
                 val apkUri = FileProvider.getUriForFile(context, authority, apkFile)
 
                 val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1386,6 +1418,68 @@ object AppUpdateManager {
         } catch (e: Exception) {
             Log.e(TAG, "Error publishing update_config to Firebase", e)
             return@withContext false
+        }
+    }
+
+    /**
+     * Programmatically initializes the default update config on the first app start.
+     */
+    suspend fun initializeDefaultUpdateConfigIfNeeded(context: Context) = withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        val isInitialized = prefs.getBoolean("is_update_config_initialized", false)
+        if (isInitialized) return@withContext
+
+        try {
+            val currentVersion = getCurrentVersionCode(context)
+            val url = "${com.example.api.FirebaseClient.activeUrl}update_config.json"
+            
+            // Check if the node already exists in Firebase RTDB
+            val getRequest = Request.Builder().url(url).get().build()
+            var exists = false
+            try {
+                client.newCall(getRequest).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val body = response.body?.string()
+                        if (!body.isNullOrBlank() && body != "null" && !body.contains("\"error\"")) {
+                            exists = true
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error checking existing update_config.json", e)
+            }
+
+            if (!exists) {
+                val json = JSONObject().apply {
+                    put("versionId", currentVersion)
+                    put("apkFileId", JSONObject.NULL)
+                    put("githubOwner", "cabharathikrishna")
+                    put("githubRepo", "lifeos")
+                }
+                val requestBody = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                val putRequest = Request.Builder().url(url).put(requestBody).build()
+                client.newCall(putRequest).execute().use { response ->
+                    if (response.isSuccessful) {
+                        Log.d(TAG, "Successfully initialized default update_config in RTDB: $json")
+                        
+                        // Also initialize versionId.json fallback
+                        try {
+                            val fallbackUrl = "${com.example.api.FirebaseClient.activeUrl}versionId.json"
+                            val fallbackBody = currentVersion.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                            val fallbackReq = Request.Builder().url(fallbackUrl).put(fallbackBody).build()
+                            client.newCall(fallbackReq).execute().close()
+                        } catch (fe: Exception) {
+                            Log.e(TAG, "Failed to initialize fallback versionId.json", fe)
+                        }
+                    } else {
+                        Log.e(TAG, "Failed to put default update_config: ${response.code} ${response.message}")
+                    }
+                }
+            }
+            // Mark as initialized in local prefs so we don't try on every launch
+            prefs.edit().putBoolean("is_update_config_initialized", true).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize default update config", e)
         }
     }
 

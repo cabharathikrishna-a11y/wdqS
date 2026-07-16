@@ -4,12 +4,12 @@ import android.os.SystemClock
 
 object StableTime {
     @Volatile
-    private var baseSystemTime: Long = com.example.util.TimeEngine.getUniversalTimeMs()
+    private var baseSystemTime: Long = System.currentTimeMillis()
     @Volatile
     private var baseElapsedRealtime: Long = SystemClock.elapsedRealtime()
 
-    fun init() {
-        baseSystemTime = com.example.util.TimeEngine.getUniversalTimeMs()
+    fun init(offsetMs: Long = 0L) {
+        baseSystemTime = System.currentTimeMillis() + offsetMs
         baseElapsedRealtime = SystemClock.elapsedRealtime()
     }
 

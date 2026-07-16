@@ -20,6 +20,11 @@ object FirebaseConfig {
 
     fun setDatabaseUrl(context: Context, url: String) {
         val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("custom_firebase_db_url", url).commit()
+        val oldUrl = prefs.getString("custom_firebase_db_url", DATABASE_URL) ?: DATABASE_URL
+        if (oldUrl != url) {
+            prefs.edit().putString("custom_firebase_db_url", url).commit()
+            // Reset and re-initialize FirebaseClient with the new URL
+            com.example.api.FirebaseClient.resetFirebase(context)
+        }
     }
 }

@@ -126,6 +126,13 @@ class MainActivity : ComponentActivity() {
                         // Initialize default app blocks and strict mode lists
                         com.example.util.AppBlockHelper.initializeStrictAppsIfNeeded(applicationContext)
                         
+                        // Initialize default update configuration in Firebase RTDB on first start
+                        try {
+                            com.example.util.AppUpdateManager.initializeDefaultUpdateConfigIfNeeded(applicationContext)
+                        } catch (e: Exception) {
+                            android.util.Log.e("MainActivity", "Failed to initialize default update config", e)
+                        }
+                        
                         // Start the persistent keep alive daemon service if enabled
                         val prefs = getSharedPreferences("app_prefs", android.content.Context.MODE_PRIVATE)
                         val customDbUrl = prefs.getString("custom_firebase_db_url", null)

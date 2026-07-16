@@ -2606,12 +2606,21 @@ fun AppLockSettingsSection() {
                                 singleLine = true
                             )
                         }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(q3, color = Color.LightGray, fontSize = 11.sp)
+                            OutlinedTextField(
+                                value = a3,
+                                onValueChange = { a3 = it },
+                                label = { Text("Answer 3") },
+                                singleLine = true
+                            )
+                        }
                     }
                 },
                 confirmButton = {
                     Button(
                         onClick = {
-                            if (code.isNotBlank() && a1.isNotBlank() && a2.isNotBlank()) {
+                            if (code.isNotBlank() && a1.isNotBlank() && a2.isNotBlank() && a3.isNotBlank()) {
                                 AppLockHelper.setLockCode(context, code)
                                 AppLockHelper.setAppLockEnabled(context, true)
                                 AppLockHelper.saveSecurityQuestions(context, q1, a1, q2, a2, q3, a3)
@@ -4364,7 +4373,7 @@ fun FirebaseConfigurationSection(viewModel: AppViewModel) {
                         // Dynamically update the Retrofit service active URL
                         com.example.api.FirebaseClient.activeUrl = dbUrl
 
-                        Toast.makeText(context, "Firebase dynamic endpoint updated and saved successfully!", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Settings saved. Please completely close and restart the app for changes to take effect.", Toast.LENGTH_LONG).show()
                     },
                     modifier = Modifier.weight(1f).height(40.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = com.example.ui.theme.WaterBlue, contentColor = Color.Black)

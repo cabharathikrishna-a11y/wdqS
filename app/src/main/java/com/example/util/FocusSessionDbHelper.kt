@@ -470,13 +470,12 @@ object FocusSessionDbHelper {
                 val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
                 
                 // --- DYNAMIC CAUSALITY GUARD ---
-                val startOfDayMs = com.example.util.TimeEngine.getStartOfDayMs()
-                val maxAllowedMs = System.currentTimeMillis() - startOfDayMs
-                val todayAccumulatedMs = db.localHistoryVaultDao().getTodayTotalFocusTimeMs(dateStr)
-                if (todayAccumulatedMs + finalFocusMs > maxAllowedMs) {
-                    android.util.Log.w("FocusSessionDbHelper", "Causality Guard: Aborting session archival. Today's accumulated time + new session exceeds time elapsed since midnight.")
+                val sessionStart = currentSession.session_id.substringAfter("sess_").toLongOrNull() ?: currentSession.last_event_ts_ms
+                val maxAllowedMs = System.currentTimeMillis() - sessionStart
+                if (finalFocusMs > maxAllowedMs + 5000L) {
+                    android.util.Log.w("FocusSessionDbHelper", "Causality Guard: Aborting session archival. Session focus duration exceeds total elapsed time since session start.")
                     withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(context, "You cannot record more focus time than has elapsed since midnight.", android.widget.Toast.LENGTH_LONG).show()
+                        android.widget.Toast.makeText(context, "You cannot record more focus time than has elapsed since start.", android.widget.Toast.LENGTH_LONG).show()
                     }
                     
                     val wipePayload = org.json.JSONObject().apply {

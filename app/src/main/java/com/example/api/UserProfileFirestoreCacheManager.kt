@@ -90,8 +90,8 @@ object UserProfileFirestoreCacheManager {
      * This keeps Firestore reads extremely low since we only fetch when we see a timestamp bump!
      */
     suspend fun checkAndSyncPeerProfile(context: Context, username: String, remoteUser: UserRemote) {
-        // Use profileLastUpdatedTs if present, or fallback to lastUpdatedTimestamp
-        val remoteTs = remoteUser.profileLastUpdatedTs ?: remoteUser.lastUpdatedTimestamp ?: 0L
+        // ONLY check profileLastUpdatedTs. Do not fall back to general activity timestamps!
+        val remoteTs = remoteUser.profileLastUpdatedTs ?: 0L
         if (remoteTs == 0L) {
             return
         }
@@ -140,6 +140,7 @@ object UserProfileFirestoreCacheManager {
                     val nickname = doc.getString("nickname")
                     val emoji = doc.getString("emoji")
                     val docTs = doc.getLong("profileLastUpdatedTs") ?: remoteTs
+                    val finalTs = maxOf(docTs, remoteTs)
 
                     Log.d(TAG, "Downloaded profile for $username: name=$name, nickname=$nickname, emoji=$emoji")
 
@@ -147,7 +148,7 @@ object UserProfileFirestoreCacheManager {
                     if (name != null) editor.putString("user_name_$username", name)
                     if (nickname != null) editor.putString("user_nickname_$username", nickname)
                     if (emoji != null) editor.putString("user_emoji_$username", emoji)
-                    editor.putLong("other_user_ts_$username", docTs)
+                    editor.putLong("other_user_ts_$username", finalTs)
                     editor.apply()
                 } else {
                     Log.w(TAG, "No Firestore document found for $username. Creating one using local RTDB data as fallback.")

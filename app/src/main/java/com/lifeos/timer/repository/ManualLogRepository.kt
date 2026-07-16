@@ -49,13 +49,11 @@ class ManualLogRepository(
         }
 
         // --- DYNAMIC CAUSALITY GUARD ---
-        val startOfDayMs = TimeEngine.getStartOfDayMs()
-        val maxAllowed = System.currentTimeMillis() - startOfDayMs
-        val currentTodayTotal = timerDao.getTodayTotalFocusTimeMs(dateStr)
-        if (currentTodayTotal + durationMs > maxAllowed) {
+        val sessionStart = nowMs - durationMs
+        if (sessionStart > System.currentTimeMillis() + 5000L) {
             return@withContext Pair(
                 false,
-                "You cannot record more focus time than has elapsed since midnight."
+                "You cannot record focus time in the future."
             )
         }
 

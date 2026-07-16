@@ -69,9 +69,6 @@ class LocalRepository(val db: AppDatabase, val context: android.content.Context)
     private val outboxQueueDao = db.outboxQueueDao()
     private val localHistoryVaultDao = db.localHistoryVaultDao()
 
-    // Structured SQLite ORM Layer
-    val sqliteOrm = SQLiteOrm(db)
-
     // Custom List Operations
     val allLists: Flow<List<CustomList>> = customListDao.getAllLists()
 
@@ -88,20 +85,65 @@ class LocalRepository(val db: AppDatabase, val context: android.content.Context)
     }
 
     // Task Operations
-    val allTasks: Flow<List<Task>> = sqliteOrm.getAllTasks()
+    val allTasks: Flow<List<Task>> = taskDao.getAllTasks()
     
     suspend fun insertTask(task: Task): Long = withContext(NonCancellable) {
-        sqliteOrm.saveTask(task)
+        val sanitized = validateAndSanitizeTask(task)
+        if (sanitized.id == 0) {
+            taskDao.insertTask(sanitized)
+        } else {
+            taskDao.updateTask(sanitized)
+            sanitized.id.toLong()
+        }
     }
 
     suspend fun updateTask(task: Task) = withContext(NonCancellable) {
-        sqliteOrm.saveTask(task)
+        val sanitized = validateAndSanitizeTask(task)
+        if (sanitized.id == 0) {
+            taskDao.insertTask(sanitized)
+        } else {
+            taskDao.updateTask(sanitized)
+            sanitized.id.toLong()
+        }
     }
 
     suspend fun deleteTask(task: Task) = withContext(NonCancellable) {
-        sqliteOrm.deleteTask(task)
+        taskDao.deleteTask(task)
         // Also delete subtasks if it's a parent
         taskDao.deleteSubtasks(task.id)
+    }
+
+    private suspend fun validateAndSanitizeTask(task: Task): Task {
+        val trimmedTitle = task.title.trim()
+        if (trimmedTitle.isEmpty()) {
+            throw IllegalArgumentException("Database Integrity Error: Task title cannot be blank.")
+        }
+
+        val validatedPriority = when (task.priority.uppercase(java.util.Locale.ROOT)) {
+            "HIGH", "MEDIUM", "LOW" -> task.priority.uppercase(java.util.Locale.ROOT)
+            else -> "MEDIUM"
+        }
+
+        val validatedMinutes = task.estimatedMinutes.coerceAtLeast(0)
+        val validatedActual = task.actualMinutes.coerceAtLeast(0)
+
+        // Referential Integrity Rule: Verify that the parent task exists
+        task.parentTaskId?.let { parentId ->
+            if (parentId != 0) {
+                val parentTask = taskDao.getTaskById(parentId)
+                if (parentTask == null) {
+                    throw IllegalArgumentException("Referential Integrity Violated: Parent Task with ID $parentId does not exist.")
+                }
+            }
+        }
+
+        return task.copy(
+            title = trimmedTitle,
+            description = task.description.trim(),
+            priority = validatedPriority,
+            estimatedMinutes = validatedMinutes,
+            actualMinutes = validatedActual
+        )
     }
 
     // Habit Operations
@@ -129,29 +171,88 @@ class LocalRepository(val db: AppDatabase, val context: android.content.Context)
     }
 
     // Journal Operations
-    val allJournalEntries: Flow<List<JournalEntry>> = sqliteOrm.getAllJournalEntries()
+    val allJournalEntries: Flow<List<JournalEntry>> = journalDao.getAllJournalEntries()
 
     fun searchJournal(query: String): Flow<List<JournalEntry>> {
         return journalDao.searchJournalEntries("%$query%")
     }
 
     suspend fun insertJournal(entry: JournalEntry): Long = withContext(NonCancellable) {
-        sqliteOrm.saveJournalEntry(entry)
+        val sanitized = validateAndSanitizeJournalEntry(entry)
+        journalDao.insertJournalEntry(sanitized)
     }
 
     suspend fun deleteJournal(entry: JournalEntry) = withContext(NonCancellable) {
-        sqliteOrm.deleteJournalEntry(entry)
+        journalDao.deleteJournalEntry(entry)
+    }
+
+    private fun validateAndSanitizeJournalEntry(entry: JournalEntry): JournalEntry {
+        val trimmedTitle = entry.title.trim()
+        val trimmedText = entry.text.trim()
+
+        if (trimmedTitle.isEmpty()) {
+            throw IllegalArgumentException("Database Integrity Error: Journal title cannot be blank.")
+        }
+        if (trimmedText.isEmpty()) {
+            throw IllegalArgumentException("Database Integrity Error: Journal content text cannot be blank.")
+        }
+
+        // Standardize dateString to YYYY-MM-DD
+        val datePattern = """^\d{4}-\d{2}-\d{2}$""".toRegex()
+        val validatedDateString = if (datePattern.matches(entry.dateString)) {
+            entry.dateString
+        } else {
+            try {
+                val parsed = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(entry.dateString)
+                if (parsed != null) {
+                    java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(parsed)
+                } else {
+                    java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                }
+            } catch (e: Exception) {
+                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+            }
+        }
+
+        return entry.copy(
+            title = trimmedTitle,
+            text = trimmedText,
+            dateString = validatedDateString
+        )
     }
 
     // Financial Operations
-    val allLedgerEntries: Flow<List<LedgerEntry>> = sqliteOrm.getAllLedgerEntries()
+    val allLedgerEntries: Flow<List<LedgerEntry>> = ledgerDao.getAllLedgerEntries()
 
     suspend fun insertLedger(entry: LedgerEntry) = withContext(NonCancellable) {
-        sqliteOrm.saveLedgerEntry(entry)
+        val sanitized = validateAndSanitizeLedgerEntry(entry)
+        ledgerDao.insertLedgerEntry(sanitized)
     }
 
     suspend fun deleteLedger(entry: LedgerEntry) = withContext(NonCancellable) {
-        sqliteOrm.deleteLedgerEntry(entry)
+        ledgerDao.deleteLedgerEntry(entry)
+    }
+
+    private fun validateAndSanitizeLedgerEntry(entry: LedgerEntry): LedgerEntry {
+        if (entry.amount <= 0.0) {
+            throw IllegalArgumentException("Database Integrity Error: Financial ledger amount must be positive.")
+        }
+
+        val validatedType = when (entry.type.uppercase(java.util.Locale.ROOT)) {
+            "INCOME", "EXPENSE" -> entry.type.uppercase(java.util.Locale.ROOT)
+            else -> throw IllegalArgumentException("Database Integrity Error: Invalid ledger entry type. Must be INCOME or EXPENSE.")
+        }
+
+        val trimmedCategory = entry.categoryTag.trim()
+        if (trimmedCategory.isEmpty()) {
+            throw IllegalArgumentException("Database Integrity Error: Financial category tag cannot be blank.")
+        }
+
+        return entry.copy(
+            type = validatedType,
+            categoryTag = trimmedCategory,
+            note = entry.note.trim()
+        )
     }
 
     // Deadline Operations

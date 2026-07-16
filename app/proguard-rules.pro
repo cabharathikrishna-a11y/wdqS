@@ -23,6 +23,7 @@
 # Preserve Room entities and database components
 -keep class com.example.data.** { *; }
 -keep class com.example.api.** { *; }
+-keep class com.lifeos.timer.** { *; }
 
 # Preserve Firebase payload data models from property obfuscation
 -keepclassmembers class * {

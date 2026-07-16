@@ -198,16 +198,7 @@ class UserRemoteAdapter {
         val uploadStatus = if (isCooldownActive) "PENDING" else savedStatus
         
         val existingDevices = user.devices ?: emptyMap()
-        var resolvedDeviceId = deviceId
-        if (context != null && deviceId != null && !existingDevices.containsKey(deviceId)) {
-            val matchingDeviceEntry = existingDevices.entries.find { it.value.deviceName == myDeviceName }
-            if (matchingDeviceEntry != null) {
-                val existingDeviceId = matchingDeviceEntry.key
-                android.util.Log.i("FirebaseApi", "Device model matches existing device in Firebase (toJson). Reusing existing ID: $existingDeviceId (was $deviceId)")
-                com.example.util.DeviceIdProvider.forceSetDeviceId(context, existingDeviceId)
-                resolvedDeviceId = existingDeviceId
-            }
-        }
+        val resolvedDeviceId = deviceId
 
         val myDeviceStats = DeviceStats(
             deviceName = myDeviceName,
@@ -535,6 +526,23 @@ object FirebaseClient {
         }
     }
 
+    fun resetFirebase(context: android.content.Context) {
+        try {
+            val app = com.google.firebase.FirebaseApp.getInstance()
+            app.delete()
+            android.util.Log.i("FirebaseClient", "Deleted custom FirebaseApp instance to prepare for re-initialization")
+        } catch (e: Exception) {
+            // Not initialized or already deleted
+        }
+        synchronized(this) {
+            isOffsetListenerAttached = false
+            cachedApi = null
+            cachedUrl = null
+        }
+        ensureFirebaseInitialized(context)
+        setupServerTimeOffsetListener(context)
+    }
+
     @Volatile
     private var isOffsetListenerAttached = false
 
@@ -692,24 +700,7 @@ class InterceptingFirebaseApi(
         if (isTester() || username == "tester_mode_user") {
             return retrofit2.Response.success(UserRemote(password = "tester"))
         }
-        val response = delegate.getUser(username)
-        val user = response.body()
-        if (user != null) {
-            val ctx = contextProvider()
-            val myDeviceName = android.os.Build.MODEL ?: "Android Device"
-            val deviceId = ctx?.let { com.example.util.DeviceIdProvider.getDeviceId(it) }
-            val existingDevices = user.devices ?: emptyMap()
-            if (ctx != null && deviceId != null && !existingDevices.containsKey(deviceId)) {
-                // Check if any existing device has the same model name
-                val matchingDeviceEntry = existingDevices.entries.find { it.value.deviceName == myDeviceName }
-                if (matchingDeviceEntry != null) {
-                    val existingDeviceId = matchingDeviceEntry.key
-                    android.util.Log.i("FirebaseApi", "Device model matches existing device in Firebase (getUser). Reusing existing ID: $existingDeviceId (was $deviceId)")
-                    com.example.util.DeviceIdProvider.forceSetDeviceId(ctx, existingDeviceId)
-                }
-            }
-        }
-        return response
+        return delegate.getUser(username)
     }
 
     private fun getAppVersionString(): String {

@@ -122,7 +122,7 @@ object FirestoreHistoryPuller {
                         dao.deleteRecordById(recordId)
                         
                         // Also delete from in-memory FocusTimerManager list
-                        withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main + NonCancellable) {
                             FocusTimerManager.deleteFocusRecordById(context, recordId)
                         }
                     } else {
@@ -212,7 +212,7 @@ object FirestoreHistoryPuller {
                         }
                         
                         // Also update/insert FocusTimerManager in-memory list
-                        withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main + NonCancellable) {
                             val record = FocusRecord(
                                 startTime = startTimeFormatted,
                                 endTime = endTimeFormatted,
@@ -314,7 +314,7 @@ object FirestoreHistoryPuller {
                 db.localHistoryVaultDao().insertRecord(vaultRecord)
                 
                 // Also update/insert FocusTimerManager in-memory list
-                withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main + NonCancellable) {
                     val record = FocusRecord(
                         startTime = startTimeFormatted,
                         endTime = endTimeFormatted,
@@ -456,7 +456,7 @@ object FirestoreHistoryPuller {
                     }
                     
                     // Also update/insert FocusTimerManager in-memory list
-                    withContext(Dispatchers.Main) {
+                    withContext(Dispatchers.Main + NonCancellable) {
                         val record = FocusRecord(
                             startTime = startTimeFormatted,
                             endTime = endTimeFormatted,
@@ -487,7 +487,7 @@ object FirestoreHistoryPuller {
         }
     }
 
-    fun recalibrateTotalFocusTime(context: Context) {
+    suspend fun recalibrateTotalFocusTime(context: Context) = withContext(Dispatchers.IO) {
         try {
             val records = FocusTimerManager.loadFocusRecords(context)
             val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -499,8 +499,10 @@ object FirestoreHistoryPuller {
             
             Log.i("FirestoreHistoryPuller", "Recalibrating totals: Today's Count = $todayRecsNum, Total Minutes = $totalMins")
             
-            FocusTimerManager.setTodayPomosCount(todayRecsNum)
-            FocusTimerManager.setTotalFocusMinutes(totalMins)
+            withContext(Dispatchers.Main) {
+                FocusTimerManager.setTodayPomosCount(todayRecsNum)
+                FocusTimerManager.setTotalFocusMinutes(totalMins)
+            }
             
             val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
             prefs.edit()
@@ -660,7 +662,7 @@ object FirestoreHistoryPuller {
                         tag = local.subject,
                         notes = "",
                         dateString = local.date_string,
-                        isEdited = isV2,
+                        isEdited = false,
                         mode = local.mode
                     )
                 } else if (isV2) {
@@ -671,7 +673,6 @@ object FirestoreHistoryPuller {
                     existing.pauseCount = local.pause_count
                     existing.taskTitle = local.task_title ?: "General Focus"
                     existing.tag = local.subject
-                    existing.isEdited = true
                 }
             }
 
@@ -704,7 +705,7 @@ object FirestoreHistoryPuller {
                         tag = remote.tag,
                         notes = remote.notes,
                         dateString = remote.dateString,
-                        isEdited = isV2,
+                        isEdited = false,
                         mode = mode
                     )
                 } else {
@@ -716,7 +717,6 @@ object FirestoreHistoryPuller {
                         existing.pauseCount = pauseCount
                         existing.taskTitle = remote.taskTitle
                         existing.tag = remote.tag
-                        existing.isEdited = true
                     } else if (!existing.isEdited) {
                         // Resolve duration mismatch: Keep the maximum recorded duration
                         val maxFocusMs = maxOf(existing.totalFocusMs, remote.durationSeconds * 1000L)

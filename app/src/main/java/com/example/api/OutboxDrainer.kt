@@ -228,6 +228,11 @@ object OutboxDrainer {
                                 .collection("daily_records").document(dateStr)
                                 .collection("sessions").document(recordId)
                                 .set(sessionMap, com.google.firebase.firestore.SetOptions.merge())
+
+                            firestore.collection("users").document(username)
+                                .collection("focus_history").document(recordId)
+                                .set(sessionMap, com.google.firebase.firestore.SetOptions.merge())
+
                             Log.d("OutboxDrainer", "Janitor: Successfully archived capped session directly to Firestore.")
 
                             val dailyStatsRef = firestore.collection("users").document(username)
@@ -872,7 +877,7 @@ object OutboxDrainer {
                     val lastMutationId = payload.optString("lastMutationId", null)
                     
                     val updatedUser = baseUser.copy(
-                        todaysFocusRecords = null,
+                        todaysFocusRecords = mergeRes.merged,
                         accumulatedTimeMs = baseUser.accumulatedTimeMs + totalFocusMs,
                         lastUpdatedTimestamp = System.currentTimeMillis(),
                         sessionId = null,
@@ -939,6 +944,9 @@ object OutboxDrainer {
                             commandDevice = myDeviceId
                         )
                         api.putUser(username, updatedUser)
+                    } else {
+                        Log.e("OutboxDrainer", "Failed to get user for WIPE action: server error ${response.code()}")
+                        return false
                     }
                     FirebaseSyncManager.publishPublicPresenceCard(
                         context,
@@ -955,6 +963,22 @@ object OutboxDrainer {
             }
             else -> return true // Unknown event, discard to unblock queue
         }
+    }
+
+    private fun sortJsonArrayByTsMs(array: org.json.JSONArray): org.json.JSONArray {
+        val events = mutableListOf<JSONObject>()
+        for (i in 0 until array.length()) {
+            val event = array.optJSONObject(i)
+            if (event != null) {
+                events.add(event)
+            }
+        }
+        events.sortBy { it.optLong("tsMs", 0L) }
+        val sortedArray = org.json.JSONArray()
+        for (event in events) {
+            sortedArray.put(event)
+        }
+        return sortedArray
     }
 
     private fun getTimelineJsonArrayString(payload: JSONObject): String {
@@ -978,11 +1002,16 @@ object OutboxDrainer {
         }
         val timelineArr = payload.optJSONArray("timeline")
         if (timelineArr != null) {
-            return timelineArr.toString()
+            return sortJsonArrayByTsMs(timelineArr).toString()
         }
         val timelineStr = payload.optString("timeline", "[]")
         if (timelineStr.trim().startsWith("[")) {
-            return timelineStr
+            return try {
+                val array = org.json.JSONArray(timelineStr)
+                sortJsonArrayByTsMs(array).toString()
+            } catch (e: Exception) {
+                timelineStr
+            }
         }
         try {
             val obj = JSONObject(timelineStr)
