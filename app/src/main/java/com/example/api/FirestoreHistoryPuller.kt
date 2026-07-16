@@ -1,0 +1,933 @@
+package com.example.api
+
+import android.content.Context
+import android.util.Log
+import com.example.data.AppDatabase
+import com.example.data.LocalHistoryVault
+import com.example.util.FocusTimerManager
+import com.example.ui.FocusRecord
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+object FirestoreHistoryPuller {
+
+    @Volatile
+    var hasRunStartupCheck = false
+
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
+        addOnCompleteListener { task ->
+            if (task.isSuccessful) {
+                cont.resume(task.result)
+            } else {
+                cont.resumeWithException(task.exception ?: Exception("Task failed"))
+            }
+        }
+    }
+
+    private fun parseToMillis(dateStr: String, timeStr: String): Long {
+        return try {
+            val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            df.timeZone = TimeZone.getDefault()
+            val parsed = df.parse("$dateStr $timeStr:00")
+            parsed?.time ?: 0L
+        } catch (e: Exception) {
+            try {
+                val df2 = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+                df2.timeZone = TimeZone.getDefault()
+                val parsed = df2.parse("$dateStr $timeStr")
+                parsed?.time ?: 0L
+            } catch (e2: Exception) {
+                System.currentTimeMillis()
+            }
+        }
+    }
+
+    private fun logToDeadLetter(context: Context, recordId: String, errorMsg: String) {
+        try {
+            val prefs = context.getSharedPreferences("dead_letter_prefs", Context.MODE_PRIVATE)
+            val existing = prefs.getStringSet("dead_letters", emptySet()) ?: emptySet()
+            val newSet = existing.toMutableSet()
+            newSet.add("$recordId: $errorMsg (at ${System.currentTimeMillis()})")
+            prefs.edit().putStringSet("dead_letters", newSet).apply()
+            Log.d("FirestoreHistoryPuller", "Document $recordId logged to DeadLetter array.")
+        } catch (e: Exception) {
+            Log.e("FirestoreHistoryPuller", "Failed to log to DeadLetter SharedPreferences", e)
+        }
+    }
+
+    suspend fun pullHistory(context: Context, username: String) = withContext(Dispatchers.IO) {
+        if (username.isBlank()) return@withContext
+        
+        val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        val lastPullTs = prefs.getLong("last_vault_pull_ts_ms", 0L)
+        val dbId = prefs.getString("custom_firestore_database_id", "(default)") ?: "(default)"
+        
+        try {
+            // LOCKED TO YOUR 2ND FIRESTORE DATABASE ("main"):
+            val firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(
+                com.google.firebase.FirebaseApp.getInstance(), 
+                "main"
+            )
+            
+            Log.d("FirestoreHistoryPuller", "Pulling Firestore history modifications since $lastPullTs for $username...")
+            
+            val query = firestore.collection("users").document(username)
+                .collection("focus_history")
+            
+            val querySnapshot = if (lastPullTs > 0L) {
+                query.whereGreaterThan("lastModifiedMs", com.google.firebase.Timestamp(Date(lastPullTs)))
+                    .get()
+                    .awaitTask()
+            } else {
+                query.get()
+                    .awaitTask()
+            }
+                
+            val db = AppDatabase.getInstance(context)
+            val dao = db.localHistoryVaultDao()
+            
+            var maxModifiedTs = lastPullTs
+            
+            for (doc in querySnapshot.documents) {
+                val recordId = doc.getString("recordId") ?: doc.id
+                val lastModifiedMs = doc.getTimestamp("lastModifiedMs")?.toDate()?.time 
+                    ?: doc.getLong("lastModifiedMs") 
+                    ?: doc.getTimestamp("timestamp")?.toDate()?.time 
+                    ?: 0L
+                
+                if (lastModifiedMs > maxModifiedTs) {
+                    maxModifiedTs = lastModifiedMs
+                }
+                
+                try {
+                    val isDeleted = doc.getBoolean("isDeleted") ?: false
+                    val sourceDeviceId = doc.getString("sourceDeviceId") ?: ""
+                    val myLocalDeviceId = OutboxDrainer.getDeviceId(context)
+                    if (sourceDeviceId.isNotEmpty() && sourceDeviceId == myLocalDeviceId) {
+                        Log.d("FirestoreHistoryPuller", "Echo-Loop Guard: Ignoring record $recordId originally generated by this device.")
+                        continue
+                    }
+                    
+                    if (isDeleted) {
+                        Log.d("FirestoreHistoryPuller", "Tombstone detected! Deleting record: $recordId")
+                        dao.deleteRecordById(recordId)
+                        
+                        // Also delete from in-memory FocusTimerManager list
+                        withContext(Dispatchers.Main) {
+                            FocusTimerManager.deleteFocusRecordById(context, recordId)
+                        }
+                    } else {
+                        Log.d("FirestoreHistoryPuller", "Upserting updated record: $recordId")
+                        val dateString = doc.getString("dateString") ?: throw IllegalArgumentException("Missing dateString")
+                        val subject = doc.getString("subject") ?: "Study"
+                        val taskTitle = doc.getString("taskTitle") ?: "General Focus"
+                        val startTimeMs = doc.getLong("startTimeMs") ?: 0L
+                        val endTimeMs = doc.getLong("endTimeMs") ?: 0L
+                        val totalFocusMs = doc.getLong("totalFocusMs") ?: 0L
+                        val totalBreakMs = doc.getLong("totalBreakMs") ?: 0L
+                        val pauseCount = doc.getLong("pauseCount")?.toInt() ?: 0
+                        val durationFormatted = doc.getString("durationFormatted") ?: ""
+                        val startTimeFormattedRaw = doc.getString("startTimeFormatted") ?: ""
+                        val endTimeFormattedRaw = doc.getString("endTimeFormatted") ?: ""
+                        val startTimeFormatted = if (startTimeMs > 0L) {
+                            java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(startTimeMs))
+                        } else {
+                            startTimeFormattedRaw
+                        }
+                        val endTimeFormatted = if (endTimeMs > 0L) {
+                            java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(endTimeMs))
+                        } else {
+                            endTimeFormattedRaw
+                        }
+                        val mode = doc.getString("mode") ?: "POMODORO"
+                        
+                        val isV2 = recordId.endsWith("_v2")
+                        val baseRecordId = if (isV2) recordId.substringBefore("_v2") else recordId
+
+                        val vaultRecord = LocalHistoryVault(
+                            record_id = recordId,
+                            date_string = dateString,
+                            subject = subject,
+                            task_title = taskTitle,
+                            start_time_ms = startTimeMs,
+                            end_time_ms = endTimeMs,
+                            total_focus_ms = totalFocusMs,
+                            total_break_ms = totalBreakMs,
+                            pause_count = pauseCount,
+                            duration_formatted = durationFormatted,
+                            start_time_formatted = startTimeFormatted,
+                            end_time_formatted = endTimeFormatted,
+                            is_synced_to_firestore = 1,
+                            mode = mode,
+                            lastModifiedMs = lastModifiedMs
+                        )
+                        dao.insertRecord(vaultRecord)
+
+                        if (isV2) {
+                            val baseVaultRecord = vaultRecord.copy(record_id = baseRecordId)
+                            dao.insertRecord(baseVaultRecord)
+                        }
+
+                        // Write to the FocusRecordEntity table to persist in the main focus records list
+                        try {
+                            if (isV2) {
+                                // Overwrite conflict guard: Delete any old FocusRecordEntity entries matching this session
+                                db.focusRecordDao().getRecordsForDate(dateString).forEach { entity ->
+                                    if (entity.timestamp == startTimeMs || (entity.startTime == startTimeFormatted && entity.tag == subject)) {
+                                        db.focusRecordDao().deleteRecord(entity)
+                                    }
+                                }
+                            }
+
+                            val existingEntities = db.focusRecordDao().getRecordsForDate(dateString)
+                            val alreadyExists = existingEntities.any { 
+                                it.startTime == startTimeFormatted && it.endTime == endTimeFormatted && it.tag == subject 
+                            }
+                            if (!alreadyExists) {
+                                val newDbRecord = com.example.data.FocusRecordEntity(
+                                    taskTitle = taskTitle,
+                                    tag = subject,
+                                    notes = doc.getString("notes") ?: "",
+                                    durationSeconds = (totalFocusMs / 1000).toInt(),
+                                    durationMinutes = (totalFocusMs / 1000 / 60).toInt(),
+                                    dateString = dateString,
+                                    startTime = startTimeFormatted,
+                                    endTime = endTimeFormatted,
+                                    timestamp = startTimeMs
+                                )
+                                db.focusRecordDao().insertRecord(newDbRecord)
+                                Log.d("FirestoreHistoryPuller", "Successfully saved synced record $recordId to FocusRecordEntity DB")
+                            }
+                        } catch (e: Exception) {
+                            Log.e("FirestoreHistoryPuller", "Failed to save synced record to FocusRecordEntity DB", e)
+                        }
+                        
+                        // Also update/insert FocusTimerManager in-memory list
+                        withContext(Dispatchers.Main) {
+                            val record = FocusRecord(
+                                startTime = startTimeFormatted,
+                                endTime = endTimeFormatted,
+                                taskTitle = taskTitle,
+                                durationMinutes = (totalFocusMs / 1000 / 60).toInt(),
+                                dateString = dateString,
+                                notes = doc.getString("notes") ?: "",
+                                durationSeconds = (totalFocusMs / 1000).toInt(),
+                                tag = subject,
+                                id = baseRecordId,
+                                totalBreakMs = totalBreakMs
+                            )
+                            FocusTimerManager.upsertFocusRecordById(context, baseRecordId, record)
+                            if (isV2) {
+                                FocusTimerManager.upsertFocusRecordById(context, recordId, record.copy(id = recordId))
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("FirestoreHistoryPuller", "Safe parsing failed for document: $recordId", e)
+                    logToDeadLetter(context, recordId, e.message ?: "Unknown error")
+                }
+            }
+            
+            if (maxModifiedTs > lastPullTs) {
+                prefs.edit().putLong("last_vault_pull_ts_ms", maxModifiedTs).apply()
+                Log.d("FirestoreHistoryPuller", "Updated last_vault_pull_ts_ms to $maxModifiedTs")
+            }
+            
+        } catch (e: Exception) {
+            Log.e("FirestoreHistoryPuller", "Error pulling history from Firestore", e)
+        }
+    }
+
+    suspend fun fetchAndStoreFocusRecordBySessionId(context: Context, username: String, sessionId: String): LocalHistoryVault? = withContext(Dispatchers.IO) {
+        if (username.isBlank() || sessionId.isBlank()) return@withContext null
+        try {
+            val firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(
+                com.google.firebase.FirebaseApp.getInstance(), 
+                "main"
+            )
+            
+            Log.d("FirestoreHistoryPuller", "Direct fetch: Querying focus_history for sessionId: $sessionId")
+            
+            val doc = firestore.collection("users").document(username)
+                .collection("focus_history").document(sessionId)
+                .get()
+                .awaitTask()
+                
+            if (doc.exists()) {
+                val recordId = doc.getString("recordId") ?: doc.id
+                val lastModifiedMs = doc.getTimestamp("lastModifiedMs")?.toDate()?.time 
+                    ?: doc.getLong("lastModifiedMs") 
+                    ?: doc.getTimestamp("timestamp")?.toDate()?.time 
+                    ?: 0L
+                    
+                val dateString = doc.getString("dateString") ?: ""
+                val subject = doc.getString("subject") ?: "Study"
+                val taskTitle = doc.getString("taskTitle") ?: "General Focus"
+                val startTimeMs = doc.getLong("startTimeMs") ?: 0L
+                val endTimeMs = doc.getLong("endTimeMs") ?: 0L
+                val totalFocusMs = doc.getLong("totalFocusMs") ?: 0L
+                val totalBreakMs = doc.getLong("totalBreakMs") ?: 0L
+                val pauseCount = doc.getLong("pauseCount")?.toInt() ?: 0
+                val durationFormatted = doc.getString("durationFormatted") ?: ""
+                val startTimeFormattedRaw = doc.getString("startTimeFormatted") ?: ""
+                val endTimeFormattedRaw = doc.getString("endTimeFormatted") ?: ""
+                val startTimeFormatted = if (startTimeMs > 0L) {
+                    java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(startTimeMs))
+                } else {
+                    startTimeFormattedRaw
+                }
+                val endTimeFormatted = if (endTimeMs > 0L) {
+                    java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(endTimeMs))
+                } else {
+                    endTimeFormattedRaw
+                }
+                val mode = doc.getString("mode") ?: "POMODORO"
+                
+                val vaultRecord = LocalHistoryVault(
+                    record_id = recordId,
+                    date_string = dateString,
+                    subject = subject,
+                    task_title = taskTitle,
+                    start_time_ms = startTimeMs,
+                    end_time_ms = endTimeMs,
+                    total_focus_ms = totalFocusMs,
+                    total_break_ms = totalBreakMs,
+                    pause_count = pauseCount,
+                    duration_formatted = durationFormatted,
+                    start_time_formatted = startTimeFormatted,
+                    end_time_formatted = endTimeFormatted,
+                    is_synced_to_firestore = 1,
+                    mode = mode,
+                    lastModifiedMs = lastModifiedMs
+                )
+                
+                val db = AppDatabase.getInstance(context)
+                db.localHistoryVaultDao().insertRecord(vaultRecord)
+                
+                // Also update/insert FocusTimerManager in-memory list
+                withContext(Dispatchers.Main) {
+                    val record = FocusRecord(
+                        startTime = startTimeFormatted,
+                        endTime = endTimeFormatted,
+                        taskTitle = taskTitle,
+                        durationMinutes = (totalFocusMs / 1000 / 60).toInt(),
+                        dateString = dateString,
+                        notes = doc.getString("notes") ?: "",
+                        durationSeconds = (totalFocusMs / 1000).toInt(),
+                        tag = subject,
+                        id = recordId,
+                        totalBreakMs = totalBreakMs
+                    )
+                    FocusTimerManager.upsertFocusRecordById(context, recordId, record)
+                }
+                
+                Log.d("FirestoreHistoryPuller", "Successfully fetched, parsed, and locally stored session: $recordId")
+                return@withContext vaultRecord
+            } else {
+                Log.w("FirestoreHistoryPuller", "No focus record document found for sessionId: $sessionId")
+            }
+        } catch (e: Exception) {
+            Log.e("FirestoreHistoryPuller", "Error in fetchAndStoreFocusRecordBySessionId", e)
+        }
+        return@withContext null
+    }
+
+    suspend fun checkAndAlignAllSessionsWithFirestore(context: Context, username: String) = withContext(Dispatchers.IO) {
+        if (username.isBlank()) return@withContext
+        if (hasRunStartupCheck) {
+            Log.d("FirestoreHistoryPuller", "Startup check already executed in this session. Skipping.")
+            return@withContext
+        }
+        try {
+            val firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(
+                com.google.firebase.FirebaseApp.getInstance(), 
+                "main"
+            )
+            val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+            val lastPullTs = prefs.getLong("last_vault_pull_ts_ms", 0L)
+            
+            Log.d("FirestoreHistoryPuller", "⚡ STARTUP SECURE CHECK: Checking new/modified focus session documents in Firestore for user: $username (since $lastPullTs)")
+            
+            val query = firestore.collection("users").document(username)
+                .collection("focus_history")
+            
+            val querySnapshot = if (lastPullTs > 0L) {
+                query.whereGreaterThan("lastModifiedMs", com.google.firebase.Timestamp(Date(lastPullTs)))
+                    .get()
+                    .awaitTask()
+            } else {
+                query.get()
+                    .awaitTask()
+            }
+                
+            val db = AppDatabase.getInstance(context)
+            val dao = db.localHistoryVaultDao()
+            val localRecords = dao.getAllHistoryDirect()
+            val localRecordIds = localRecords.map { it.record_id }.toSet()
+            
+            var hasMissingInLocal = false
+            
+            for (doc in querySnapshot.documents) {
+                val recordId = doc.getString("recordId") ?: doc.id
+                val isDeleted = doc.getBoolean("isDeleted") ?: false
+                if (isDeleted) continue
+                
+                if (!localRecordIds.contains(recordId)) {
+                    Log.i("FirestoreHistoryPuller", "Found missing focus record in Firestore: $recordId. Syncing and recalibrating.")
+                    
+                    val dateString = doc.getString("dateString") ?: ""
+                    val subject = doc.getString("subject") ?: "Study"
+                    val taskTitle = doc.getString("taskTitle") ?: "General Focus"
+                    val startTimeMs = doc.getLong("startTimeMs") ?: 0L
+                    val endTimeMs = doc.getLong("endTimeMs") ?: 0L
+                    val totalFocusMs = doc.getLong("totalFocusMs") ?: 0L
+                    val totalBreakMs = doc.getLong("totalBreakMs") ?: 0L
+                    val pauseCount = doc.getLong("pauseCount")?.toInt() ?: 0
+                    val durationFormatted = doc.getString("durationFormatted") ?: ""
+                    val startTimeFormattedRaw = doc.getString("startTimeFormatted") ?: ""
+                    val endTimeFormattedRaw = doc.getString("endTimeFormatted") ?: ""
+                    val startTimeFormatted = if (startTimeMs > 0L) {
+                        java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(startTimeMs))
+                    } else {
+                        startTimeFormattedRaw
+                    }
+                    val endTimeFormatted = if (endTimeMs > 0L) {
+                        java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(endTimeMs))
+                    } else {
+                        endTimeFormattedRaw
+                    }
+                    val mode = doc.getString("mode") ?: "POMODORO"
+                    val lastModifiedMs = doc.getTimestamp("lastModifiedMs")?.toDate()?.time 
+                        ?: doc.getLong("lastModifiedMs") 
+                        ?: doc.getTimestamp("timestamp")?.toDate()?.time 
+                        ?: 0L
+                        
+                    val vaultRecord = LocalHistoryVault(
+                        record_id = recordId,
+                        date_string = dateString,
+                        subject = subject,
+                        task_title = taskTitle,
+                        start_time_ms = startTimeMs,
+                        end_time_ms = endTimeMs,
+                        total_focus_ms = totalFocusMs,
+                        total_break_ms = totalBreakMs,
+                        pause_count = pauseCount,
+                        duration_formatted = durationFormatted,
+                        start_time_formatted = startTimeFormatted,
+                        end_time_formatted = endTimeFormatted,
+                        is_synced_to_firestore = 1,
+                        mode = mode,
+                        lastModifiedMs = lastModifiedMs
+                    )
+                    dao.insertRecord(vaultRecord)
+
+                    // Write to the FocusRecordEntity table to persist in the main focus records list
+                    try {
+                        val existingEntities = db.focusRecordDao().getRecordsForDate(dateString)
+                        val alreadyExists = existingEntities.any { 
+                            it.startTime == startTimeFormatted && it.endTime == endTimeFormatted && it.tag == subject 
+                        }
+                        if (!alreadyExists) {
+                            val newDbRecord = com.example.data.FocusRecordEntity(
+                                taskTitle = taskTitle,
+                                tag = subject,
+                                notes = doc.getString("notes") ?: "",
+                                durationSeconds = (totalFocusMs / 1000).toInt(),
+                                durationMinutes = (totalFocusMs / 1000 / 60).toInt(),
+                                dateString = dateString,
+                                startTime = startTimeFormatted,
+                                endTime = endTimeFormatted,
+                                timestamp = startTimeMs
+                            )
+                            db.focusRecordDao().insertRecord(newDbRecord)
+                            Log.d("FirestoreHistoryPuller", "Successfully saved synced record $recordId to FocusRecordEntity DB")
+                        }
+                    } catch (e: Exception) {
+                        Log.e("FirestoreHistoryPuller", "Failed to save synced record to FocusRecordEntity DB during startup check", e)
+                    }
+                    
+                    // Also update/insert FocusTimerManager in-memory list
+                    withContext(Dispatchers.Main) {
+                        val record = FocusRecord(
+                            startTime = startTimeFormatted,
+                            endTime = endTimeFormatted,
+                            taskTitle = taskTitle,
+                            durationMinutes = (totalFocusMs / 1000 / 60).toInt(),
+                            dateString = dateString,
+                            notes = doc.getString("notes") ?: "",
+                            durationSeconds = (totalFocusMs / 1000).toInt(),
+                            tag = subject,
+                            id = recordId,
+                            totalBreakMs = totalBreakMs
+                        )
+                        FocusTimerManager.upsertFocusRecordById(context, recordId, record)
+                    }
+                    hasMissingInLocal = true
+                }
+            }
+            
+            if (hasMissingInLocal) {
+                Log.d("FirestoreHistoryPuller", "Found and synchronized missing records from Firestore. Recalibrating totals...")
+                recalibrateTotalFocusTime(context)
+            } else {
+                Log.d("FirestoreHistoryPuller", "Startup check completed. No missing focus records detected locally.")
+            }
+            hasRunStartupCheck = true
+        } catch (e: Exception) {
+            Log.e("FirestoreHistoryPuller", "Error in checkAndAlignAllSessionsWithFirestore", e)
+        }
+    }
+
+    fun recalibrateTotalFocusTime(context: Context) {
+        try {
+            val records = FocusTimerManager.loadFocusRecords(context)
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            
+            // Filter records for today
+            val todayRecs = records.filter { it.dateString == todayStr }
+            val todayRecsNum = todayRecs.size
+            val totalMins = records.sumOf { it.durationMinutes }
+            
+            Log.i("FirestoreHistoryPuller", "Recalibrating totals: Today's Count = $todayRecsNum, Total Minutes = $totalMins")
+            
+            FocusTimerManager.setTodayPomosCount(todayRecsNum)
+            FocusTimerManager.setTotalFocusMinutes(totalMins)
+            
+            val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+            prefs.edit()
+                .putInt("today_pomos_count", todayRecsNum)
+                .putInt("total_focus_minutes", totalMins)
+                .apply()
+        } catch (e: Exception) {
+            Log.e("FirestoreHistoryPuller", "Failed to recalibrate total focus time", e)
+        }
+    }
+
+    suspend fun performDeepRecalibrationAndSync(context: Context, onComplete: ((String) -> Unit)? = null) = withContext(Dispatchers.IO) {
+        hasRunStartupCheck = false // Allow startup align-check to run again on deep/manual sync
+        val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        val currentUsername = prefs.getString("current_username", null)
+        val isLoggedIn = prefs.getBoolean("is_logged_in", false)
+        
+        if (!isLoggedIn || currentUsername.isNullOrBlank()) {
+            val msg = "Recalibration Skipped: User not logged in."
+            FocusTimerManager.addSystemLog(context, "Alignment Skipped", "FIREBASE_SYNC", msg)
+            onComplete?.invoke(msg)
+            return@withContext
+        }
+
+        FocusTimerManager.addSystemLog(context, "Audit Diagnostic Triggered", "FIREBASE_SYNC", "Manual/Auto Sync alignment of focus logs initiated.")
+
+        val lastSavedSessionTimestamp = prefs.getLong("last_saved_session_timestamp", 0L)
+        val timeSinceLastSave = System.currentTimeMillis() - lastSavedSessionTimestamp
+        if (timeSinceLastSave < 10000L) {
+            val warningMsg = "Deep audit deferred. Local save cooldown active (last save was ${timeSinceLastSave / 1000}s ago). Waiting 10 seconds for all devices to stabilize..."
+            FocusTimerManager.addSystemLog(context, "Audit Deferred", "FIREBASE_SYNC", warningMsg)
+            onComplete?.invoke(warningMsg)
+            return@withContext
+        }
+
+        try {
+            // 1. Fetch user to check other devices
+            val response = com.example.api.FirebaseClient.api.getUser(currentUsername)
+            if (!response.isSuccessful) {
+                val errMsg = "Recalibration aborted. Server returned error code: ${response.code()}"
+                FocusTimerManager.addSystemLog(context, "Audit Aborted", "FIREBASE_SYNC", errMsg)
+                onComplete?.invoke(errMsg)
+                return@withContext
+            }
+
+            val baseUser = response.body() ?: throw Exception("User remote object is null")
+            val devices = baseUser.devices ?: emptyMap()
+            val myDeviceId = com.example.util.DeviceIdProvider.getDeviceId(context)
+            var pendingOtherDeviceName: String? = null
+
+            devices.forEach { (devId, devStats) ->
+                if (devId != myDeviceId && devStats.uploadStatus == "PENDING") {
+                    pendingOtherDeviceName = devStats.deviceName ?: "Other Device"
+                }
+            }
+
+            if (pendingOtherDeviceName != null) {
+                val warningMsg = "Deep audit paused. Connected device [$pendingOtherDeviceName] is currently uploading new focus logs. Waiting for upload to complete..."
+                FocusTimerManager.addSystemLog(context, "Audit Deferred", "FIREBASE_SYNC", warningMsg)
+                onComplete?.invoke(warningMsg)
+                return@withContext
+            }
+
+            // 2. Fetch all of today's focus records from Firestore
+            val firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(
+                com.google.firebase.FirebaseApp.getInstance(), 
+                "main"
+            )
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+            FocusTimerManager.addSystemLog(context, "Auditing Databases", "FIREBASE_SYNC", "Querying Firestore and local SQLite records for date $todayStr...")
+
+            val querySnapshot = firestore.collection("users").document(currentUsername)
+                .collection("focus_history")
+                .whereEqualTo("dateString", todayStr)
+                .get()
+                .awaitTask()
+
+            val firestoreRecords = mutableListOf<FocusRecord>()
+            for (doc in querySnapshot.documents) {
+                val recordId = doc.getString("recordId") ?: doc.id
+                val taskTitle = doc.getString("taskTitle") ?: "General Focus"
+                val tag = doc.getString("tag") ?: "Study"
+                val notes = doc.getString("notes") ?: ""
+                val totalFocusMs = doc.getLong("totalFocusMs") ?: 0L
+                val durSecs = doc.getLong("durationSeconds")?.toInt() ?: (totalFocusMs / 1000).toInt()
+                val durMins = doc.getLong("durationMinutes")?.toInt() ?: (totalFocusMs / 1000 / 60).toInt()
+                val startTimeMs = doc.getLong("startTimeMs") ?: 0L
+                val endTimeMs = doc.getLong("endTimeMs") ?: 0L
+                val startTimeRaw = doc.getString("startTime") ?: doc.getString("startTimeFormatted") ?: ""
+                val endTimeRaw = doc.getString("endTime") ?: doc.getString("endTimeFormatted") ?: ""
+                val startTime = if (startTimeMs > 0L) {
+                    java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(startTimeMs))
+                } else {
+                    startTimeRaw
+                }
+                val endTime = if (endTimeMs > 0L) {
+                    java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(java.util.Date(endTimeMs))
+                } else {
+                    endTimeRaw
+                }
+                
+                firestoreRecords.add(
+                    FocusRecord(
+                        startTime = startTime,
+                        endTime = endTime,
+                        taskTitle = taskTitle,
+                        durationMinutes = durMins,
+                        dateString = todayStr,
+                        notes = notes,
+                        durationSeconds = durSecs,
+                        tag = tag,
+                        id = recordId,
+                        totalBreakMs = totalFocusMs - durSecs * 1000L // Use duration difference as approximation if any or fallback to 0L
+                    )
+                )
+            }
+
+            // 3. Fetch local history vault records for today
+            val db = AppDatabase.getInstance(context)
+            val localVaultToday = db.localHistoryVaultDao().getAllHistoryDirect().filter { it.date_string == todayStr }
+
+            // --- UNIFIED MUTABLE MERGE ENGINE (OVERLAP & MISMATCH RESOLUTION) ---
+            class MergedSession(
+                val id: String,
+                var startTimeMs: Long,
+                var endTimeMs: Long,
+                var totalFocusMs: Long,
+                var totalBreakMs: Long,
+                var pauseCount: Int,
+                var taskTitle: String,
+                var tag: String,
+                var notes: String,
+                var dateString: String,
+                var isEdited: Boolean = false,
+                var isDeleted: Boolean = false,
+                var mode: String = "POMODORO"
+            )
+
+            val sessionMap = mutableMapOf<String, MergedSession>()
+
+            // A. Populate from Local Vault
+            for (local in localVaultToday) {
+                val isV2 = local.record_id.endsWith("_v2")
+                val baseId = if (isV2) local.record_id.substringBefore("_v2") else local.record_id
+                
+                val existing = sessionMap[baseId]
+                if (existing == null) {
+                    sessionMap[baseId] = MergedSession(
+                        id = baseId,
+                        startTimeMs = local.start_time_ms,
+                        endTimeMs = local.end_time_ms,
+                        totalFocusMs = local.total_focus_ms,
+                        totalBreakMs = local.total_break_ms,
+                        pauseCount = local.pause_count,
+                        taskTitle = local.task_title ?: "General Focus",
+                        tag = local.subject,
+                        notes = "",
+                        dateString = local.date_string,
+                        isEdited = isV2,
+                        mode = local.mode
+                    )
+                } else if (isV2) {
+                    existing.startTimeMs = local.start_time_ms
+                    existing.endTimeMs = local.end_time_ms
+                    existing.totalFocusMs = local.total_focus_ms
+                    existing.totalBreakMs = local.total_break_ms
+                    existing.pauseCount = local.pause_count
+                    existing.taskTitle = local.task_title ?: "General Focus"
+                    existing.tag = local.subject
+                    existing.isEdited = true
+                }
+            }
+
+            // B. Populate/Merge from Firestore Remote Records
+            for (remote in firestoreRecords) {
+                val isV2 = remote.id.endsWith("_v2")
+                val baseId = if (isV2) remote.id.substringBefore("_v2") else remote.id
+                
+                val remoteDoc = querySnapshot.documents.find { (it.getString("recordId") ?: it.id) == remote.id }
+                val startTimeMs = remoteDoc?.getLong("startTimeMs") ?: try {
+                    baseId.substringAfter("sess_").toLong()
+                } catch (e: Exception) {
+                    System.currentTimeMillis() - remote.durationSeconds * 1000L
+                }
+                val endTimeMs = remoteDoc?.getLong("endTimeMs") ?: (startTimeMs + remote.durationSeconds * 1000L)
+                val totalBreakMs = remoteDoc?.getLong("totalBreakMs") ?: 0L
+                val pauseCount = remoteDoc?.getLong("pauseCount")?.toInt() ?: 0
+                val mode = remoteDoc?.getString("mode") ?: if (remote.notes == "STOPWATCH_SESSION") "STOPWATCH" else "POMODORO"
+
+                val existing = sessionMap[baseId]
+                if (existing == null) {
+                    sessionMap[baseId] = MergedSession(
+                        id = baseId,
+                        startTimeMs = startTimeMs,
+                        endTimeMs = endTimeMs,
+                        totalFocusMs = remote.durationSeconds * 1000L,
+                        totalBreakMs = totalBreakMs,
+                        pauseCount = pauseCount,
+                        taskTitle = remote.taskTitle,
+                        tag = remote.tag,
+                        notes = remote.notes,
+                        dateString = remote.dateString,
+                        isEdited = isV2,
+                        mode = mode
+                    )
+                } else {
+                    if (isV2) {
+                        existing.startTimeMs = startTimeMs
+                        existing.endTimeMs = endTimeMs
+                        existing.totalFocusMs = remote.durationSeconds * 1000L
+                        existing.totalBreakMs = totalBreakMs
+                        existing.pauseCount = pauseCount
+                        existing.taskTitle = remote.taskTitle
+                        existing.tag = remote.tag
+                        existing.isEdited = true
+                    } else if (!existing.isEdited) {
+                        // Resolve duration mismatch: Keep the maximum recorded duration
+                        val maxFocusMs = maxOf(existing.totalFocusMs, remote.durationSeconds * 1000L)
+                        if (existing.totalFocusMs != maxFocusMs) {
+                            existing.totalFocusMs = maxFocusMs
+                            existing.endTimeMs = existing.startTimeMs + maxFocusMs
+                            existing.isEdited = true
+                        }
+                    }
+                }
+            }
+
+            // C. Resolve Session Overlaps
+            val activeSessions = sessionMap.values.filter { !it.isDeleted }.sortedBy { it.startTimeMs }.toMutableList()
+            var correctionsMade = 0
+
+            var i = 0
+            while (i < activeSessions.size - 1) {
+                val current = activeSessions[i]
+                val next = activeSessions[i + 1]
+
+                if (next.startTimeMs < current.endTimeMs) {
+                    // Overlap detected! Overwrite/merge next into current
+                    val mergedStartTime = minOf(current.startTimeMs, next.startTimeMs)
+                    val mergedEndTime = maxOf(current.endTimeMs, next.endTimeMs)
+                    val mergedFocusMs = maxOf(current.totalFocusMs, next.totalFocusMs)
+                    val mergedBreakMs = maxOf(current.totalBreakMs, next.totalBreakMs)
+                    val mergedPauseCount = maxOf(current.pauseCount, next.pauseCount)
+
+                    current.startTimeMs = mergedStartTime
+                    current.endTimeMs = mergedEndTime
+                    current.totalFocusMs = mergedFocusMs
+                    current.totalBreakMs = mergedBreakMs
+                    current.pauseCount = mergedPauseCount
+                    current.isEdited = true // Signals that an edit happened
+
+                    next.isDeleted = true
+                    db.localHistoryVaultDao().deleteRecordById(next.id)
+                    db.localHistoryVaultDao().deleteRecordById("${next.id}_v2")
+                    firestore.collection("users").document(currentUsername)
+                        .collection("focus_history").document(next.id)
+                        .delete()
+                        .awaitTask()
+                    firestore.collection("users").document(currentUsername)
+                        .collection("focus_history").document("${next.id}_v2")
+                        .delete()
+                        .awaitTask()
+
+                    FocusTimerManager.addSystemLog(
+                        context,
+                        "Overlap Overwritten",
+                        "FIREBASE_SYNC",
+                        "Overlapping sessions ${current.id} and ${next.id} merged into ${current.id}_v2."
+                    )
+                    correctionsMade++
+
+                    activeSessions.removeAt(i + 1)
+                } else {
+                    i++
+                }
+            }
+
+            // D. Save and Sync Final Aligned Sessions
+            for (session in sessionMap.values) {
+                if (session.isDeleted) continue
+
+                val vaultRecord = LocalHistoryVault(
+                    record_id = session.id,
+                    date_string = session.dateString,
+                    subject = session.tag,
+                    task_title = session.taskTitle,
+                    start_time_ms = session.startTimeMs,
+                    end_time_ms = session.endTimeMs,
+                    total_focus_ms = session.totalFocusMs,
+                    total_break_ms = session.totalBreakMs,
+                    pause_count = session.pauseCount,
+                    duration_formatted = com.example.util.TimeEngine.formatDuration(session.totalFocusMs),
+                    start_time_formatted = com.example.util.TimeEngine.formatTimestamp(session.startTimeMs),
+                    end_time_formatted = com.example.util.TimeEngine.formatTimestamp(session.endTimeMs),
+                    is_synced_to_firestore = 1,
+                    mode = session.mode
+                )
+
+                if (session.isEdited) {
+                    // Update original record ID
+                    db.localHistoryVaultDao().insertRecord(vaultRecord)
+                    // Save Clone with "_v2" suffix stating edit occurred
+                    val v2Record = vaultRecord.copy(record_id = "${session.id}_v2")
+                    db.localHistoryVaultDao().insertRecord(v2Record)
+
+                    // Sync BOTH to Firestore
+                    val baseSessionMap = hashMapOf<String, Any>(
+                        "recordId" to session.id,
+                        "taskTitle" to session.taskTitle,
+                        "tag" to session.tag,
+                        "notes" to session.notes,
+                        "totalFocusMs" to session.totalFocusMs,
+                        "totalBreakMs" to session.totalBreakMs,
+                        "pauseCount" to session.pauseCount,
+                        "dateString" to session.dateString,
+                        "startTime" to com.example.util.TimeEngine.formatTimestamp(session.startTimeMs),
+                        "endTime" to com.example.util.TimeEngine.formatTimestamp(session.endTimeMs),
+                        "startTimeMs" to session.startTimeMs,
+                        "endTimeMs" to session.endTimeMs,
+                        "lastModifiedMs" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                        "sourceDeviceId" to myDeviceId,
+                        "mode" to session.mode
+                    )
+
+                    firestore.collection("users").document(currentUsername)
+                        .collection("focus_history").document(session.id)
+                        .set(baseSessionMap, com.google.firebase.firestore.SetOptions.merge())
+                        .awaitTask()
+
+                    firestore.collection("users").document(currentUsername)
+                        .collection("focus_history").document("${session.id}_v2")
+                        .set(baseSessionMap, com.google.firebase.firestore.SetOptions.merge())
+                        .awaitTask()
+
+                    correctionsMade++
+                } else {
+                    // Ensure local is stored
+                    db.localHistoryVaultDao().insertRecord(vaultRecord)
+                }
+
+                // Make sure main FocusRecordEntity exists locally
+                try {
+                    val existingEntities = db.focusRecordDao().getRecordsForDate(session.dateString)
+                    val alreadyExists = existingEntities.any { 
+                        it.startTime == com.example.util.TimeEngine.formatTimestamp(session.startTimeMs) && 
+                        it.endTime == com.example.util.TimeEngine.formatTimestamp(session.endTimeMs) && 
+                        it.tag == session.tag 
+                    }
+                    if (!alreadyExists) {
+                        val newDbRecord = com.example.data.FocusRecordEntity(
+                            taskTitle = session.taskTitle,
+                            tag = session.tag,
+                            notes = session.notes,
+                            durationSeconds = (session.totalFocusMs / 1000).toInt(),
+                            durationMinutes = (session.totalFocusMs / 1000 / 60).toInt(),
+                            dateString = session.dateString,
+                            startTime = com.example.util.TimeEngine.formatTimestamp(session.startTimeMs),
+                            endTime = com.example.util.TimeEngine.formatTimestamp(session.endTimeMs),
+                            timestamp = session.startTimeMs
+                        )
+                        db.focusRecordDao().insertRecord(newDbRecord)
+                    }
+                } catch (e: Exception) {
+                    Log.e("FirestoreHistoryPuller", "Error writing FocusRecordEntity", e)
+                }
+            }
+
+            // 4. Recalculate today's total focus after calibration
+            val freshVaultToday = db.localHistoryVaultDao().getAllHistoryDirect().filter { it.date_string == todayStr && !it.record_id.endsWith("_v2") }
+            val totalSeconds = freshVaultToday.sumOf { it.total_focus_ms / 1000 }
+            val pomosCount = freshVaultToday.filter { (it.total_focus_ms / 1000 / 60) >= 20 }.size
+
+            prefs.edit()
+                .putInt("today_pomos_count", pomosCount)
+                .putInt("total_focus_minutes", (totalSeconds / 60).toInt())
+                .apply()
+
+            withContext(Dispatchers.Main) {
+                FocusTimerManager.setTodayPomosCount(pomosCount)
+                FocusTimerManager.setTotalFocusMinutes((totalSeconds / 60).toInt())
+                
+                // Reload in-memory list
+                val updatedRecordsList = freshVaultToday.map {
+                    FocusRecord(
+                        startTime = it.start_time_formatted,
+                        endTime = it.end_time_formatted,
+                        taskTitle = it.task_title ?: "General Focus",
+                        durationMinutes = (it.total_focus_ms / 1000 / 60).toInt(),
+                        dateString = todayStr,
+                        notes = "",
+                        durationSeconds = (it.total_focus_ms / 1000).toInt(),
+                        tag = it.subject,
+                        id = it.record_id,
+                        totalBreakMs = it.total_break_ms
+                    )
+                }
+                FocusTimerManager.setFocusRecords(updatedRecordsList)
+            }
+
+            // Write back updated accumulatedTimeMs and todaysFocusRecords to Firebase User Node
+            val updatedUser = baseUser.copy(
+                accumulatedTimeMs = totalSeconds * 1000L,
+                lastUpdatedTimestamp = System.currentTimeMillis(),
+                todaysFocusRecords = FocusTimerManager.focusRecords.value.filter { it.dateString == todayStr }
+            )
+            com.example.api.FirebaseClient.api.putUser(currentUsername, updatedUser)
+
+            // Re-evaluate local device upload status, keeping PENDING if within the 10-second cooldown
+            val unsyncedCount = db.localHistoryVaultDao().getUnsyncedRecords().size
+            val timeSinceLastSave = System.currentTimeMillis() - prefs.getLong("last_saved_session_timestamp", 0L)
+            val isCooldownActive = timeSinceLastSave < 10000L
+            val finalStatus = if (unsyncedCount > 0 || isCooldownActive) "PENDING" else "COMPLETED"
+            prefs.edit().putString("local_device_upload_status", finalStatus).apply()
+
+            val successMsg = if (correctionsMade > 0) {
+                "Audit calibration completed! Corrected/aligned $correctionsMade mismatch log entries. Synced total is ${(totalSeconds / 60)} minutes."
+            } else {
+                "Audit calibration complete. Local and cloud records are in perfect alignment. Total is ${(totalSeconds / 60)} minutes."
+            }
+
+            FocusTimerManager.addSystemLog(context, "Recalibration Success", "FIREBASE_SYNC", successMsg)
+            onComplete?.invoke(successMsg)
+        } catch (e: Exception) {
+            val errMsg = "Recalibration error: ${e.message}"
+            FocusTimerManager.addSystemLog(context, "Recalibration Error", "FIREBASE_SYNC", errMsg)
+            onComplete?.invoke(errMsg)
+        }
+    }
+}
